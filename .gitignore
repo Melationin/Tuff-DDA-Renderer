@@ -1,0 +1,9 @@
+build/
+out/
+*.exe
+*.spv
+*.png
+*.bmp
+*.zip
+.vs/
+CMakeUserPresets.json

@@ -1,0 +1,1263 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct BlockRenderInfo {
+    uint faceTex[3];
+    uint meta;
+    uint bakedQuadOffset;
+    uint bakedQuadCount;
+    uint waterTexLayer;
+    uint lodMeta;
+    uint lodFaceInset;
+    uint raymarchBoxOffset;
+    uint raymarchBoxCount;
+    uint pad2;
+};
+
+struct BakedQuadGpu {
+    float pos[12];   // 4 vertices (x,y,z) in [0..1] local block space (CCW outward)
+    float uv[8];     // 4 UVs (u,v) in [0..1]
+    uint texLayer;
+    // bits 0..2: cullFace (0..5, 7=none); bits 3..5: shadeDir (0..5, 6=noShade);
+    // bits 6..7: renderPass (0=Opaque, 1=Cutout, 2=Translucent);
+    // bits 8..10: tintMode; bit 11: useAo; bits 16..31: fixedTintRGB565
+    uint meta;
+    uint pad0;
+    uint pad1;
+};
+
+layout(std140, set = 0, binding = 0) uniform FrameUniforms {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 frustumPlanes[6];
+    ivec4 camSec;
+    vec4 camFract;
+    vec4 fogColor;
+    vec4 skyZenith;
+    vec4 sunDir;
+    uvec4 maxDrawsPerPass;
+    uvec4 maxMeshletsPerBin;
+    uvec4 maxCustomDraws;
+    vec4 sliceBounds;
+    vec4 lodParams;
+} ubo;
+
+layout(std430, set = 0, binding = 1) readonly buffer SectionGridBuf {
+    int sectionGrid[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BrickMaskBuf {
+    uvec4 brickMeta[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer BrickVoxelBuf {
+    uint brickVoxels[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer BlockInfoBuf {
+    BlockRenderInfo blocks[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer BakedQuadBuf {
+    BakedQuadGpu bakedQuads[];
+};
+
+layout(set = 0, binding = 6) uniform sampler2DArray uBlockTex;
+layout(set = 0, binding = 7) uniform sampler2D uLightmap;
+
+layout(std430, set = 0, binding = 8) readonly buffer BrickLightBuf {
+    uint brickLights[];
+};
+
+layout(std430, set = 0, binding = 9) writeonly buffer OutPixelBuf {
+    uint outRgba[];
+};
+
+layout(push_constant) uniform PushConstants {
+    int minSecX;
+    int minSecY;
+    int minSecZ;
+    uint dimSecX;
+    uint dimSecY;
+    uint dimSecZ;
+    uint maxSteps;
+    uint flags;   // bit 0: sunShadow, bit 1: hasBrickLights, bit 2: volumetricTrans
+    uint width;
+    uint height;
+    uint ssaa;    // 1, 2 (2x2 = 4 samples), or 4 (4x4 = 16 samples)
+    uint pad0;
+} pc;
+
+const float kDirShade[6] = float[6](0.60, 0.60, 1.00, 0.50, 0.80, 0.80);
+const float kAoTable[4] = float[4](0.42, 0.62, 0.80, 1.00);
+const ivec3 kNormals[6] = ivec3[6](
+    ivec3( 1,  0,  0),
+    ivec3(-1,  0,  0),
+    ivec3( 0,  1,  0),
+    ivec3( 0, -1,  0),
+    ivec3( 0,  0,  1),
+    ivec3( 0,  0, -1)
+);
+
+const vec3 kCubeU[6] = vec3[6](
+    vec3( 0.0,  0.0, -1.0), // 0: +X
+    vec3( 0.0,  0.0,  1.0), // 1: -X
+    vec3( 1.0,  0.0,  0.0), // 2: +Y
+    vec3( 1.0,  0.0,  0.0), // 3: -Y
+    vec3( 1.0,  0.0,  0.0), // 4: +Z
+    vec3(-1.0,  0.0,  0.0)  // 5: -Z
+);
+
+const vec3 kCubeV[6] = vec3[6](
+    vec3( 0.0, -1.0,  0.0), // 0: +X
+    vec3( 0.0, -1.0,  0.0), // 1: -X
+    vec3( 0.0,  0.0,  1.0), // 2: +Y
+    vec3( 0.0,  0.0, -1.0), // 3: -Y
+    vec3( 0.0, -1.0,  0.0), // 4: +Z
+    vec3( 0.0, -1.0,  0.0)  // 5: -Z
+);
+
+const float kCrossMin = 0.1464466;
+const float kCrossMax = 0.8535534;
+
+vec3 unpackRgb565(uint c) {
+    float r = float((c >> 11u) & 0x1Fu) / 31.0;
+    float g = float((c >> 5u) & 0x3Fu) / 63.0;
+    float b = float(c & 0x1Fu) / 31.0;
+    return vec3(r, g, b);
+}
+
+uint getBlockFaceTex(uint stateId, uint dir) {
+    uint word = blocks[stateId].faceTex[dir >> 1u];
+    return (word >> ((dir & 1u) * 16u)) & 0xFFFu;
+}
+
+int getSectionEntry(ivec3 sec) {
+    uint idx = uint(sec.x) + uint(sec.z) * pc.dimSecX + uint(sec.y) * pc.dimSecX * pc.dimSecZ;
+    return sectionGrid[idx];
+}
+
+uint getBrickVoxel(uint brickIdx, ivec3 lpos) {
+    uint vIdx = uint(lpos.x) + uint(lpos.z) * 16u + uint(lpos.y) * 256u;
+    uvec4 meta = brickMeta[brickIdx];
+    uint base = meta.z;
+    uint packInfo = meta.w;
+    uint bpeLog2 = packInfo & 7u;
+    if (bpeLog2 == 4u) {
+        uint word = brickVoxels[base + (vIdx >> 1u)];
+        return (word >> ((vIdx & 1u) * 16u)) & 0xFFFFu;
+    }
+    uint palWords = packInfo >> 3u;
+    uint perWordLog2 = 5u - bpeLog2;
+    uint wordIdx = vIdx >> perWordLog2;
+    uint lane = vIdx & ((1u << perWordLog2) - 1u);
+    uint bitMask = (1u << (1u << bpeLog2)) - 1u;
+    uint palIdx = (brickVoxels[base + palWords + wordIdx] >> (lane << bpeLog2)) & bitMask;
+    uint pw = brickVoxels[base + (palIdx >> 1u)];
+    return (pw >> ((palIdx & 1u) * 16u)) & 0xFFFFu;
+}
+
+bool subBrickOccupied(uvec2 mask, ivec3 sub) {
+    uint bit = uint(sub.x) + uint(sub.z) * 4u + uint(sub.y) * 16u;
+    if (bit < 32u) {
+        return ((mask.x >> bit) & 1u) != 0u;
+    }
+    return ((mask.y >> (bit - 32u)) & 1u) != 0u;
+}
+
+uint sampleWorldVoxelState(ivec3 gv) {
+    if (gv.x < 0 || gv.y < 0 || gv.z < 0) return 0u;
+    ivec3 sec = gv >> 4;
+    if (sec.x >= int(pc.dimSecX) || sec.y >= int(pc.dimSecY) || sec.z >= int(pc.dimSecZ)) return 0u;
+    int entry = getSectionEntry(sec);
+    if (entry == 0) return 0u;
+    if (entry < 0) return uint(-(entry + 1));
+    return getBrickVoxel(uint(entry - 1), gv & 15);
+}
+
+uint sampleWorldLight(ivec3 gv) {
+    if ((pc.flags & 2u) == 0u) return 0xF0u;
+    if (gv.x < 0 || gv.y < 0 || gv.z < 0) return 0xF0u;
+    ivec3 sec = gv >> 4;
+    if (sec.x >= int(pc.dimSecX) || sec.y >= int(pc.dimSecY) || sec.z >= int(pc.dimSecZ)) return 0xF0u;
+    int entry = getSectionEntry(sec);
+    if (entry <= 0) return 0xF0u;
+    uint brickIdx = uint(entry - 1);
+    ivec3 lp = gv & 15;
+    uint vIdx = uint(lp.x) + uint(lp.z) * 16u + uint(lp.y) * 256u;
+    uint word = brickLights[brickIdx * 1024u + (vIdx >> 2u)];
+    return (word >> ((vIdx & 3u) * 8u)) & 0xFFu;
+}
+
+bool isVoxelOccluding(ivec3 gv) {
+    uint sid = sampleWorldVoxelState(gv);
+    if (sid == 0u) return false;
+    return ((blocks[sid].meta >> 4u) & 1u) != 0u;
+}
+
+vec2 computeFaceUv(uint dir, vec3 pLocal) {
+    if (dir == 0u) return vec2(1.0 - pLocal.z, 1.0 - pLocal.y);
+    if (dir == 1u) return vec2(pLocal.z,       1.0 - pLocal.y);
+    if (dir == 2u) return vec2(pLocal.x,       pLocal.z);
+    if (dir == 3u) return vec2(pLocal.x,       1.0 - pLocal.z);
+    if (dir == 4u) return vec2(pLocal.x,       1.0 - pLocal.y);
+    return vec2(1.0 - pLocal.x, 1.0 - pLocal.y);
+}
+
+vec4 samplePlaneTexGrad(uint texLayer, vec2 uv, vec3 N, vec3 U, vec3 V, float tHit,
+                        vec3 rd, vec3 rdDx, vec3 rdDy, vec2 uvScale) {
+    float rdn = dot(rd, N);
+    float denom = (abs(rdn) < 1e-4) ? ((rdn >= 0.0) ? 1e-4 : -1e-4) : rdn;
+    float distScale = ((pc.flags & 8u) != 0u) ? 1.0 : tHit;
+    vec3 dpDx = distScale * (rdDx - rd * (dot(rdDx, N) / denom));
+    vec3 dpDy = distScale * (rdDy - rd * (dot(rdDy, N) / denom));
+    vec2 dUdx = clamp(vec2(dot(dpDx, U), dot(dpDx, V)) * uvScale, vec2(-8.0), vec2(8.0));
+    vec2 dUdy = clamp(vec2(dot(dpDy, U), dot(dpDy, V)) * uvScale, vec2(-8.0), vec2(8.0));
+    return textureGrad(uBlockTex, vec3(uv, float(texLayer)), dUdx, dUdy);
+}
+
+vec4 sampleBlockTexGrad(uint texLayer, vec2 uv, uint dir, float tHit,
+                        vec3 rd, vec3 rdDx, vec3 rdDy, vec2 uvScale) {
+    return samplePlaneTexGrad(texLayer, uv, vec3(kNormals[dir]), kCubeU[dir], kCubeV[dir],
+                              tHit, rd, rdDx, rdDy, uvScale);
+}
+
+vec3 resolveTint(uint tintMode, uint dir, uint fixedTint565) {
+    if (tintMode == 1u) return vec3(0.486, 0.741, 0.420);
+    if (tintMode == 2u) return vec3(0.388, 0.659, 0.255);
+    if (tintMode == 3u) return vec3(0.247, 0.463, 0.894);
+    if (tintMode == 4u) {
+        return (dir == 2u) ? vec3(0.486, 0.741, 0.420) : vec3(1.0);
+    }
+    if (tintMode == 5u) return unpackRgb565(fixedTint565);
+    return vec3(1.0);
+}
+
+vec3 evaluateSky(vec3 dir) {
+    vec3 horizon = ubo.fogColor.rgb;
+    vec3 zenith = ubo.skyZenith.rgb;
+
+    float up = clamp(dir.y, 0.0, 1.0);
+    vec3 skyCol = mix(horizon, zenith, pow(up, 0.55));
+    if (dir.y < 0.0) {
+        skyCol = mix(horizon, horizon * 0.72, clamp(-dir.y * 4.0, 0.0, 1.0));
+    }
+
+    vec3 sunD = normalize(ubo.sunDir.xyz);
+    vec3 sunRight = abs(sunD.y) < 0.99
+        ? normalize(cross(vec3(0.0, 1.0, 0.0), sunD))
+        : vec3(1.0, 0.0, 0.0);
+    vec3 sunUp = cross(sunD, sunRight);
+
+    float sunDot = dot(dir, sunD);
+    if (sunDot > 0.0) {
+        float ux = abs(dot(dir, sunRight));
+        float uy = abs(dot(dir, sunUp));
+        float dSq = max(ux, uy);
+        float sunVis = smoothstep(-0.08, 0.12, sunD.y);
+        if (dSq < 0.072) {
+            skyCol = mix(skyCol, vec3(1.0, 0.97, 0.84), sunVis);
+        } else if (dSq < 0.145) {
+            float halo = 1.0 - (dSq - 0.072) / 0.073;
+            skyCol += vec3(0.32, 0.25, 0.14) * (halo * halo) * sunVis;
+        }
+    } else {
+        vec3 moonD = -sunD;
+        float ux = abs(dot(dir, sunRight));
+        float uy = abs(dot(dir, sunUp));
+        float dSq = max(ux, uy);
+        float moonVis = smoothstep(-0.08, 0.12, moonD.y);
+        if (dSq < 0.055) {
+            skyCol = mix(skyCol, vec3(0.86, 0.90, 0.98), moonVis * 0.9);
+        }
+    }
+
+    float horizonBlend = 1.0 - smoothstep(0.0, 0.18, abs(dir.y));
+    return mix(skyCol, horizon, horizonBlend * 0.65);
+}
+
+struct HitInfo {
+    bool hit;
+    bool isCustomOrCross;
+    bool isWater;
+    float t;
+    uint dir;
+    uint stateId;
+    ivec3 vox;
+    vec3 localPos;
+    vec4 albedo;
+};
+
+struct TransState {
+    uint prevSid;
+    uint prevLayer;
+    vec3 accum;
+    float remain;
+    float firstT;
+    vec3 medRgb;
+    float medSigma;
+};
+
+void resetTransMedia(inout TransState ts) {
+    ts.prevSid = 0u;
+    ts.prevLayer = 0u;
+    ts.medSigma = 0.0;
+}
+
+bool integrateMediumStep(float dt, ivec3 exactVox, uint hDir, uint stateId, uint layer,
+                         inout TransState ts, inout HitInfo outHit) {
+    if (dt <= 0.0 || ts.medSigma <= 0.0) {
+        return false;
+    }
+    float absorb = 1.0 - exp(-ts.medSigma * dt);
+    ts.accum += ts.remain * (ts.medRgb * absorb);
+    ts.remain *= (1.0 - absorb);
+    if (ts.remain < 0.03) {
+        outHit.hit = true;
+        outHit.isCustomOrCross = false;
+        outHit.isWater = (layer == 4u);
+        outHit.t = ts.firstT;
+        outHit.dir = hDir;
+        outHit.stateId = stateId;
+        outHit.vox = exactVox;
+        outHit.localPos = vec3(0.5);
+        outHit.albedo = vec4(ts.medRgb, 1.0);
+        return true;
+    }
+    return false;
+}
+
+bool testCrossPlant(vec3 ro, vec3 rd, vec3 rdDx, vec3 rdDy, ivec3 gv, uint stateId,
+                    float tStart, float tEnd, inout HitInfo best) {
+    uint texLayer = getBlockFaceTex(stateId, 0u);
+    uint tintMode = (blocks[stateId].meta >> 6u) & 7u;
+    vec3 tint = resolveTint(tintMode, 2u, 0xFFFFu);
+    vec3 roL = ro - vec3(gv);
+
+    bool found = false;
+    float bestLocalT = tEnd;
+    float invCrossSpan = 1.0 / (kCrossMax - kCrossMin);
+
+    float denA = rd.x - rd.z;
+    if (abs(denA) > 1e-6) {
+        float t = (roL.z - roL.x) / denA;
+        if (t >= max(tStart - 1e-4, 0.0) && t <= bestLocalT) {
+            vec3 p = roL + rd * t;
+            if (p.x >= kCrossMin && p.x <= kCrossMax && p.y >= 0.0 && p.y <= 1.0 &&
+                p.z >= kCrossMin && p.z <= kCrossMax) {
+                float u = clamp((p.x - kCrossMin) * invCrossSpan, 0.0, 1.0);
+                float v = clamp(1.0 - p.y, 0.0, 1.0);
+                vec3 nA = normalize(vec3(1.0, 0.0, -1.0));
+                vec3 uA = vec3(0.5 * invCrossSpan, 0.0, 0.5 * invCrossSpan);
+                vec3 vA = vec3(0.0, -1.0, 0.0);
+                vec4 tex = samplePlaneTexGrad(texLayer, vec2(u, v), nA, uA, vA, t, rd, rdDx, rdDy, vec2(1.0));
+                if (tex.a >= 0.5) {
+                    bestLocalT = t;
+                    best.hit = true;
+                    best.isCustomOrCross = true;
+                    best.isWater = false;
+                    best.t = t;
+                    best.dir = 2u;
+                    best.stateId = stateId;
+                    best.vox = gv;
+                    best.localPos = clamp(p, 0.0, 1.0);
+                    best.albedo = vec4(tex.rgb * tint, tex.a);
+                    found = true;
+                }
+            }
+        }
+    }
+
+    float denB = rd.x + rd.z;
+    if (abs(denB) > 1e-6) {
+        float t = (1.0 - roL.x - roL.z) / denB;
+        if (t >= max(tStart - 1e-4, 0.0) && t <= bestLocalT) {
+            vec3 p = roL + rd * t;
+            if (p.x >= kCrossMin && p.x <= kCrossMax && p.y >= 0.0 && p.y <= 1.0 &&
+                p.z >= kCrossMin && p.z <= kCrossMax) {
+                float u = clamp((p.x - kCrossMin) * invCrossSpan, 0.0, 1.0);
+                float v = clamp(1.0 - p.y, 0.0, 1.0);
+                vec3 nB = normalize(vec3(1.0, 0.0, 1.0));
+                vec3 uB = vec3(0.5 * invCrossSpan, 0.0, -0.5 * invCrossSpan);
+                vec3 vB = vec3(0.0, -1.0, 0.0);
+                vec4 tex = samplePlaneTexGrad(texLayer, vec2(u, v), nB, uB, vB, t, rd, rdDx, rdDy, vec2(1.0));
+                if (tex.a >= 0.5) {
+                    bestLocalT = t;
+                    best.hit = true;
+                    best.isCustomOrCross = true;
+                    best.isWater = false;
+                    best.t = t;
+                    best.dir = 2u;
+                    best.stateId = stateId;
+                    best.vox = gv;
+                    best.localPos = clamp(p, 0.0, 1.0);
+                    best.albedo = vec4(tex.rgb * tint, tex.a);
+                    found = true;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, uint stateId,
+                  float tVox, uint entryDir, float tEnd, bool volumetricTrans,
+                  inout TransState ts, inout HitInfo outHit) {
+    uint meta = blocks[stateId].meta;
+    uint layer = meta & 0xFu;
+    if (layer == 0u) {
+        resetTransMedia(ts);
+        return false;
+    }
+
+    uint quadCount = blocks[stateId].bakedQuadCount;
+    if (quadCount > 0u) {
+        uint quadOffset = blocks[stateId].bakedQuadOffset;
+        bool cullSame = ((meta >> 5u) & 1u) != 0u;
+        vec3 roL = ro - vec3(gv);
+        float bestT = 1e30;
+        bool gotHit = false;
+        bool bestIsTrans = false;
+        HitInfo candHit;
+        candHit.hit = false;
+
+        for (uint qi = 0u; qi < quadCount; ++qi) {
+            BakedQuadGpu q = bakedQuads[quadOffset + qi];
+            uint qMeta = q.meta;
+            uint cullFace = qMeta & 7u;
+            if (cullFace < 6u) {
+                uint nbSid = sampleWorldVoxelState(gv + kNormals[cullFace]);
+                if (nbSid != 0u && ((((blocks[nbSid].meta >> 4u) & 1u) != 0u) || (cullSame && nbSid == stateId))) {
+                    continue;
+                }
+            }
+
+            vec3 p0 = vec3(q.pos[0],  q.pos[1],  q.pos[2]);
+            vec3 p1 = vec3(q.pos[3],  q.pos[4],  q.pos[5]);
+            vec3 p3 = vec3(q.pos[9],  q.pos[10], q.pos[11]);
+            vec3 e1 = p1 - p0;
+            vec3 e2 = p3 - p0;
+            vec3 nRaw = cross(e1, e2);
+            float n2 = dot(nRaw, nRaw);
+            if (n2 < 1e-10) {
+                continue;
+            }
+            float denom = dot(rd, nRaw);
+            if (denom >= -1e-7) {
+                continue; // back-face or parallel (matches VK_CULL_MODE_BACK_BIT)
+            }
+            float tHit = dot(p0 - roL, nRaw) / denom;
+            if (tHit < 0.0 || tHit >= bestT) {
+                continue;
+            }
+            vec3 pHit = roL + rd * tHit;
+            vec3 h = pHit - p0;
+            float invN2 = 1.0 / n2;
+            float a = dot(cross(h, e2), nRaw) * invN2;
+            float b = dot(cross(e1, h), nRaw) * invN2;
+            if (a < -1e-4 || a > 1.0001 || b < -1e-4 || b > 1.0001) {
+                continue;
+            }
+            a = clamp(a, 0.0, 1.0);
+            b = clamp(b, 0.0, 1.0);
+
+            vec2 uv0 = vec2(q.uv[0], q.uv[1]);
+            vec2 uv1 = vec2(q.uv[2], q.uv[3]);
+            vec2 uv2 = vec2(q.uv[4], q.uv[5]);
+            vec2 uv3 = vec2(q.uv[6], q.uv[7]);
+            vec2 uv = mix(mix(uv0, uv1, a), mix(uv3, uv2, a), b);
+
+            // Exact analytic UV differentials on arbitrary tilted 3D quad
+            float distScale = ((pc.flags & 8u) != 0u) ? 1.0 : tHit;
+            vec3 dpDx = distScale * (rdDx - rd * (dot(rdDx, nRaw) / denom));
+            vec3 dpDy = distScale * (rdDy - rd * (dot(rdDy, nRaw) / denom));
+            vec3 gradA = cross(e2, nRaw) * invN2;
+            vec3 gradB = cross(nRaw, e1) * invN2;
+            vec2 dUvDa = uv1 - uv0;
+            vec2 dUvDb = uv3 - uv0;
+            vec2 dUdx = clamp(dUvDa * dot(dpDx, gradA) + dUvDb * dot(dpDx, gradB), vec2(-8.0), vec2(8.0));
+            vec2 dUdy = clamp(dUvDa * dot(dpDy, gradA) + dUvDb * dot(dpDy, gradB), vec2(-8.0), vec2(8.0));
+            vec4 tex = textureGrad(uBlockTex, vec3(uv, float(q.texLayer)), dUdx, dUdy);
+
+            uint rPass = (qMeta >> 6u) & 3u;
+            bool isCutout = (rPass == 1u);
+            bool isTransQuad = (rPass == 2u);
+            if (isCutout && tex.a < 0.5) {
+                continue;
+            }
+            if (isTransQuad && tex.a < 0.02) {
+                continue;
+            }
+
+            uint shadeDir = (qMeta >> 3u) & 7u;
+            uint tMode = (qMeta >> 8u) & 7u;
+            uint fixTint = qMeta >> 16u;
+            vec3 tint = resolveTint(tMode, min(shadeDir, 5u), fixTint);
+
+            bestT = tHit;
+            gotHit = true;
+            bestIsTrans = isTransQuad;
+            candHit.hit = true;
+            candHit.isCustomOrCross = true;
+            candHit.isWater = false;
+            candHit.t = tHit;
+            candHit.dir = shadeDir;
+            candHit.stateId = stateId;
+            candHit.vox = gv;
+            candHit.localPos = clamp(pHit, 0.0, 1.0);
+            candHit.albedo = vec4(tex.rgb * tint, tex.a);
+        }
+        if (!gotHit) {
+            return false;
+        }
+        if (bestIsTrans) {
+            bool cullSame = ((meta >> 5u) & 1u) != 0u;
+            if (cullSame && stateId == ts.prevSid && candHit.t <= tVox + 1e-4) {
+                return false;
+            }
+            if (candHit.albedo.a < 0.98) {
+                ts.prevSid = stateId;
+                ts.prevLayer = layer;
+                uint normDir = min(candHit.dir, 5u);
+                uint selfL = sampleWorldLight(gv);
+                uint frontL = sampleWorldLight(gv + kNormals[normDir]);
+                uint lb = (max(selfL >> 4u, frontL >> 4u) << 4u) | max(selfL & 0xFu, frontL & 0xFu);
+                vec2 lmUv = vec2((float(lb & 0xFu) + 0.5) / 16.0, (float(lb >> 4u) + 0.5) / 16.0);
+                vec3 lm = ((pc.flags & 2u) != 0u) ? texture(uLightmap, lmUv).rgb
+                                                   : texture(uLightmap, vec2(0.5 / 16.0, 15.5 / 16.0)).rgb;
+                float a = clamp(candHit.albedo.a, 0.02, 0.98);
+                if (ts.firstT < 0.0) {
+                    ts.firstT = candHit.t;
+                }
+                float shade = (candHit.dir < 6u) ? kDirShade[candHit.dir] : 1.0;
+                ts.accum += ts.remain * (candHit.albedo.rgb * lm * shade * a);
+                ts.remain *= (1.0 - a);
+                if (ts.remain >= 0.05) {
+                    return false;
+                }
+                outHit = candHit;
+                outHit.t = ts.firstT;
+                return true;
+            }
+        }
+        resetTransMedia(ts);
+        outHit = candHit;
+        return true;
+    }
+
+    if (layer == 3u) {
+        if (testCrossPlant(ro, rd, rdDx, rdDy, gv, stateId, tVox, tEnd, outHit)) {
+            resetTransMedia(ts);
+            return true;
+        }
+        resetTransMedia(ts);
+        return false;
+    }
+
+    if (layer == 4u || layer == 5u) {
+        bool cullSame = ((meta >> 5u) & 1u) != 0u;
+        bool sameMedium = (cullSame && stateId == ts.prevSid) || (layer == 4u && ts.prevLayer == 4u);
+        if (sameMedium) {
+            if (volumetricTrans) {
+                ivec3 exactVox = ivec3(floor(ro + rd * (tVox + 1e-4)));
+                return integrateMediumStep(max(tEnd - tVox, 0.0), exactVox, entryDir, stateId, layer, ts, outHit);
+            }
+            return false;
+        }
+
+        float tHit = tVox;
+        uint hDir = entryDir;
+        if (layer == 4u) {
+            uint aboveSid = sampleWorldVoxelState(gv + ivec3(0, 1, 0));
+            uint aboveLay = blocks[aboveSid].meta & 0xFu;
+            if (aboveLay != 4u) {
+                vec3 roL = ro - vec3(gv);
+                vec3 t0 = (vec3(0.0) - roL) * invRd;
+                vec3 t1 = (vec3(1.0, 0.875, 1.0) - roL) * invRd;
+                vec3 tSm = min(t0, t1);
+                vec3 tLg = max(t0, t1);
+                float tNear = max(tSm.x, max(tSm.y, tSm.z));
+                float tFar  = min(tLg.x, min(tLg.y, tLg.z));
+                if (tFar <= max(tNear, 0.0)) {
+                    resetTransMedia(ts);
+                    return false;
+                }
+                tHit = max(tNear, 0.0);
+                if (tNear > 0.0) {
+                    if (tNear == tSm.x)      hDir = (invRd.x >= 0.0) ? 1u : 0u;
+                    else if (tNear == tSm.y) hDir = (invRd.y >= 0.0) ? 3u : 2u;
+                    else                     hDir = (invRd.z >= 0.0) ? 5u : 4u;
+                }
+            }
+        }
+
+        ts.prevSid = stateId;
+        ts.prevLayer = layer;
+
+        vec3 hitWorld = ro + rd * tHit;
+        vec3 pHit = fract(hitWorld);
+        vec2 uv = computeFaceUv(hDir, pHit);
+        uint texLayer = getBlockFaceTex(stateId, hDir);
+        vec4 tex = sampleBlockTexGrad(texLayer, uv, hDir, tHit, rd, rdDx, rdDy, vec2(1.0));
+        uint tintMode = (meta >> 6u) & 7u;
+        vec3 tint = resolveTint(tintMode, hDir, 0xFFFFu);
+        vec3 rgb = tex.rgb * tint;
+
+        ivec3 exactVox = ivec3(floor(hitWorld - vec3(kNormals[hDir]) * 1e-3));
+        uint lightByte = sampleWorldLight(exactVox + kNormals[hDir]);
+        if (layer == 4u && hDir == 2u) {
+            uint selfL = sampleWorldLight(exactVox);
+            lightByte = (max(selfL >> 4u, lightByte >> 4u) << 4u) | max(selfL & 0xFu, lightByte & 0xFu);
+        }
+        vec2 lmUv = vec2((float(lightByte & 0xFu) + 0.5) / 16.0, (float(lightByte >> 4u) + 0.5) / 16.0);
+        vec3 lm = texture(uLightmap, lmUv).rgb;
+
+        float a = clamp(tex.a, 0.12, 0.88);
+        if (ts.firstT < 0.0) {
+            ts.firstT = tHit;
+        }
+        float shade = kDirShade[hDir];
+
+        if (!volumetricTrans) {
+            ts.accum += ts.remain * (rgb * lm * shade * a);
+            ts.remain *= (1.0 - a);
+            if (ts.remain >= 0.05) {
+                return false;
+            }
+            outHit.hit = true;
+            outHit.isCustomOrCross = false;
+            outHit.isWater = (layer == 4u);
+            outHit.t = ts.firstT;
+            outHit.dir = hDir;
+            outHit.stateId = stateId;
+            outHit.vox = exactVox;
+            outHit.localPos = pHit;
+            outHit.albedo = vec4(rgb, a);
+            return true;
+        }
+
+        if (tHit > 1e-4) {
+            float aSurf = (layer == 4u) ? (a * 0.25) : (a * 0.35);
+            ts.accum += ts.remain * (rgb * lm * shade * aSurf);
+            ts.remain *= (1.0 - aSurf);
+        }
+        ts.medRgb = rgb * lm;
+        ts.medSigma = (layer == 4u) ? 0.14 : clamp(a * 0.38, 0.08, 0.45);
+        return integrateMediumStep(max(tEnd - tHit, 0.0), exactVox, hDir, stateId, layer, ts, outHit);
+    }
+
+    if (layer == 2u) {
+        bool cullSame = ((meta >> 5u) & 1u) != 0u;
+        if (cullSame && sampleWorldVoxelState(gv + kNormals[entryDir]) == stateId) {
+            return false;
+        }
+    }
+
+    vec3 hitWorld = ro + rd * tVox;
+    vec3 pHit = fract(hitWorld);
+    vec2 uv = computeFaceUv(entryDir, pHit);
+    uint texLayer = getBlockFaceTex(stateId, entryDir);
+    vec4 tex = sampleBlockTexGrad(texLayer, uv, entryDir, tVox, rd, rdDx, rdDy, vec2(1.0));
+
+    if (layer == 2u && tex.a < 0.5) {
+        resetTransMedia(ts);
+        return false;
+    }
+
+    uint tintMode = (meta >> 6u) & 7u;
+    vec3 tint = resolveTint(tintMode, entryDir, 0xFFFFu);
+    vec3 rgb;
+    if (tintMode == 4u && entryDir != 2u && entryDir != 3u) {
+        uint ovTex = (meta >> 9u) & 0xFFFu;
+        if (ovTex == 0u) ovTex = texLayer + 1u;
+        vec4 ov = sampleBlockTexGrad(ovTex, uv, entryDir, tVox, rd, rdDx, rdDy, vec2(1.0));
+        rgb = mix(tex.rgb, ov.rgb * vec3(0.486, 0.741, 0.420), ov.a);
+    } else {
+        rgb = tex.rgb * tint;
+    }
+
+    ivec3 exactVox = ivec3(floor(hitWorld - vec3(kNormals[entryDir]) * 1e-3));
+    resetTransMedia(ts);
+
+    outHit.hit = true;
+    outHit.isCustomOrCross = false;
+    outHit.isWater = false;
+    outHit.t = tVox;
+    outHit.dir = entryDir;
+    outHit.stateId = stateId;
+    outHit.vox = exactVox;
+    outHit.localPos = pHit;
+    outHit.albedo = vec4(rgb, tex.a);
+    return true;
+}
+
+bool marchBrickSub(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
+                   ivec3 stepSign, ivec3 posStep, vec3 tDeltaVox,
+                   ivec3 sec, ivec3 sub, bool isUniformCustom, uint uniformSid, uint brickIdx,
+                   float tSubStart, float tSubEnd, uint subEntryDir, bool volumetricTrans,
+                   inout TransState ts, inout HitInfo outHit) {
+    ivec3 minV = sub * 4;
+    ivec3 maxV = minV + 4;
+    vec3 pLocal = (ro + rd * (tSubStart + 1e-4)) - vec3(sec * 16);
+    ivec3 vox = clamp(ivec3(floor(pLocal)), minV, maxV - 1);
+    vec3 tMaxVox = (vec3(sec * 16 + vox + posStep) - ro) * invRd;
+    float tCur = tSubStart;
+    uint dir = subEntryDir;
+
+    for (int i = 0; i < 12; ++i) {
+        float tNext = min(min(tMaxVox.x, min(tMaxVox.y, tMaxVox.z)), tSubEnd);
+        uint sid = isUniformCustom ? uniformSid : getBrickVoxel(brickIdx, vox);
+        if (sid != 0u) {
+            if (testVoxelHit(ro, rd, invRd, rdDx, rdDy, sec * 16 + vox, sid, tCur, dir, tNext,
+                             volumetricTrans, ts, outHit)) {
+                return true;
+            }
+        } else {
+            resetTransMedia(ts);
+        }
+        if (tMaxVox.x <= tMaxVox.y && tMaxVox.x <= tMaxVox.z) {
+            tCur = tMaxVox.x;
+            tMaxVox.x += tDeltaVox.x;
+            vox.x += stepSign.x;
+            dir = (stepSign.x > 0) ? 1u : 0u;
+        } else if (tMaxVox.y <= tMaxVox.z) {
+            tCur = tMaxVox.y;
+            tMaxVox.y += tDeltaVox.y;
+            vox.y += stepSign.y;
+            dir = (stepSign.y > 0) ? 3u : 2u;
+        } else {
+            tCur = tMaxVox.z;
+            tMaxVox.z += tDeltaVox.z;
+            vox.z += stepSign.z;
+            dir = (stepSign.z > 0) ? 5u : 4u;
+        }
+        if (any(lessThan(vox, minV)) || any(greaterThanEqual(vox, maxV))) {
+            break;
+        }
+    }
+    return false;
+}
+
+bool marchBrick(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
+                ivec3 stepSign, ivec3 posStep, vec3 tDeltaSub, vec3 tDeltaVox,
+                ivec3 sec, int entry, float tSecStart, float tSecEnd, uint secEntryDir,
+                bool volumetricTrans, inout TransState ts, inout HitInfo outHit) {
+    bool isUniformCustom = (entry < 0);
+    uint uniformSid = isUniformCustom ? uint(-(entry + 1)) : 0u;
+    uint brickIdx = isUniformCustom ? 0u : uint(entry - 1);
+    uvec2 mask = isUniformCustom ? uvec2(0xFFFFFFFFu) : brickMeta[brickIdx].xy;
+    if (mask.x == 0u && mask.y == 0u) {
+        resetTransMedia(ts);
+        return false;
+    }
+
+    vec3 pLocal = (ro + rd * (tSecStart + 1e-4)) - vec3(sec * 16);
+    ivec3 sub = clamp(ivec3(floor(pLocal / 4.0)), ivec3(0), ivec3(3));
+    vec3 tMaxSub = (vec3(sec * 16 + (sub + posStep) * 4) - ro) * invRd;
+    float tCur = tSecStart;
+    uint dir = secEntryDir;
+
+    for (int i = 0; i < 12; ++i) {
+        float tNext = min(min(tMaxSub.x, min(tMaxSub.y, tMaxSub.z)), tSecEnd);
+        if (isUniformCustom || subBrickOccupied(mask, sub)) {
+            if (marchBrickSub(ro, rd, invRd, rdDx, rdDy, stepSign, posStep, tDeltaVox,
+                              sec, sub, isUniformCustom, uniformSid, brickIdx,
+                              tCur, tNext, dir, volumetricTrans, ts, outHit)) {
+                return true;
+            }
+        } else {
+            resetTransMedia(ts);
+        }
+        if (tMaxSub.x <= tMaxSub.y && tMaxSub.x <= tMaxSub.z) {
+            tCur = tMaxSub.x;
+            tMaxSub.x += tDeltaSub.x;
+            sub.x += stepSign.x;
+            dir = (stepSign.x > 0) ? 1u : 0u;
+        } else if (tMaxSub.y <= tMaxSub.z) {
+            tCur = tMaxSub.y;
+            tMaxSub.y += tDeltaSub.y;
+            sub.y += stepSign.y;
+            dir = (stepSign.y > 0) ? 3u : 2u;
+        } else {
+            tCur = tMaxSub.z;
+            tMaxSub.z += tDeltaSub.z;
+            sub.z += stepSign.z;
+            dir = (stepSign.z > 0) ? 5u : 4u;
+        }
+        if (any(lessThan(sub, ivec3(0))) || any(greaterThanEqual(sub, ivec3(4)))) {
+            break;
+        }
+    }
+    return false;
+}
+
+float traceShadowRay(vec3 ro, vec3 sunDir, ivec3 ignoreVox) {
+    vec3 safeRd = vec3(
+        abs(sunDir.x) < 1e-6 ? (sunDir.x >= 0.0 ? 1e-6 : -1e-6) : sunDir.x,
+        abs(sunDir.y) < 1e-6 ? (sunDir.y >= 0.0 ? 1e-6 : -1e-6) : sunDir.y,
+        abs(sunDir.z) < 1e-6 ? (sunDir.z >= 0.0 ? 1e-6 : -1e-6) : sunDir.z
+    );
+    vec3 invRd = 1.0 / safeRd;
+    vec3 worldMax = vec3(float(pc.dimSecX) * 16.0, float(pc.dimSecY) * 16.0, float(pc.dimSecZ) * 16.0);
+    if (any(lessThan(ro, vec3(0.0))) || any(greaterThanEqual(ro, worldMax))) {
+        return 1.0;
+    }
+
+    ivec3 stepSign = ivec3(sunDir.x >= 0.0 ? 1 : -1, sunDir.y >= 0.0 ? 1 : -1, sunDir.z >= 0.0 ? 1 : -1);
+    ivec3 posStep = ivec3(greaterThan(stepSign, ivec3(0)));
+    vec3 tDeltaSec = abs(invRd) * 16.0;
+    vec3 tDeltaSub = abs(invRd) * 4.0;
+    vec3 tDeltaVox = abs(invRd);
+
+    ivec3 sec = clamp(ivec3(floor(ro / 16.0)), ivec3(0), ivec3(pc.dimSecX, pc.dimSecY, pc.dimSecZ) - 1);
+    vec3 tMaxSec = (vec3((sec + posStep) * 16) - ro) * invRd;
+    float tCur = 0.0;
+
+    for (int s = 0; s < 64; ++s) {
+        float tNext = min(tMaxSec.x, min(tMaxSec.y, tMaxSec.z));
+        int entry = getSectionEntry(sec);
+        if (entry != 0 && entry < 0) {
+            uint uSid = uint(-(entry + 1));
+            uint uLay = blocks[uSid].meta & 0xFu;
+            if (blocks[uSid].bakedQuadCount == 0u) {
+                if (uLay == 1u || uLay == 2u) return 0.0;
+                entry = 0;
+            }
+        }
+        if (entry != 0) {
+            uint brickIdx = (entry > 0) ? uint(entry - 1) : 0u;
+            uvec2 mask = (entry > 0) ? brickMeta[brickIdx].xy : uvec2(0xFFFFFFFFu);
+            if (mask.x != 0u || mask.y != 0u) {
+                vec3 pL = (ro + sunDir * (tCur + 1e-4)) - vec3(sec * 16);
+                ivec3 sub = clamp(ivec3(floor(pL / 4.0)), ivec3(0), ivec3(3));
+                vec3 tMaxSub = (vec3(sec * 16 + (sub + posStep) * 4) - ro) * invRd;
+                float tSubCur = tCur;
+                for (int si = 0; si < 12; ++si) {
+                    float tSubNext = min(min(tMaxSub.x, min(tMaxSub.y, tMaxSub.z)), tNext);
+                    if (entry < 0 || subBrickOccupied(mask, sub)) {
+                        ivec3 minV = sub * 4;
+                        vec3 pV = (ro + sunDir * (tSubCur + 1e-4)) - vec3(sec * 16);
+                        ivec3 vox = clamp(ivec3(floor(pV)), minV, minV + 3);
+                        vec3 tMaxVox = (vec3(sec * 16 + vox + posStep) - ro) * invRd;
+                        for (int vi = 0; vi < 12; ++vi) {
+                            ivec3 gv = sec * 16 + vox;
+                            if (!all(equal(gv, ignoreVox))) {
+                                uint sid = (entry < 0) ? uint(-(entry + 1)) : getBrickVoxel(brickIdx, vox);
+                                if (sid != 0u) {
+                                    uint lay = blocks[sid].meta & 0xFu;
+                                    if (lay == 1u || lay == 2u || lay == 6u) {
+                                        return 0.0;
+                                    }
+                                }
+                            }
+                            if (tMaxVox.x <= tMaxVox.y && tMaxVox.x <= tMaxVox.z) {
+                                tMaxVox.x += tDeltaVox.x; vox.x += stepSign.x;
+                            } else if (tMaxVox.y <= tMaxVox.z) {
+                                tMaxVox.y += tDeltaVox.y; vox.y += stepSign.y;
+                            } else {
+                                tMaxVox.z += tDeltaVox.z; vox.z += stepSign.z;
+                            }
+                            if (any(lessThan(vox, minV)) || any(greaterThanEqual(vox, minV + 4))) break;
+                        }
+                    }
+                    if (tMaxSub.x <= tMaxSub.y && tMaxSub.x <= tMaxSub.z) {
+                        tSubCur = tMaxSub.x; tMaxSub.x += tDeltaSub.x; sub.x += stepSign.x;
+                    } else if (tMaxSub.y <= tMaxSub.z) {
+                        tSubCur = tMaxSub.y; tMaxSub.y += tDeltaSub.y; sub.y += stepSign.y;
+                    } else {
+                        tSubCur = tMaxSub.z; tMaxSub.z += tDeltaSub.z; sub.z += stepSign.z;
+                    }
+                    if (any(lessThan(sub, ivec3(0))) || any(greaterThanEqual(sub, ivec3(4)))) break;
+                    if (tSubCur > 512.0) return 1.0;
+                }
+            }
+        }
+        if (tMaxSec.x <= tMaxSec.y && tMaxSec.x <= tMaxSec.z) {
+            tCur = tMaxSec.x; tMaxSec.x += tDeltaSec.x; sec.x += stepSign.x;
+        } else if (tMaxSec.y <= tMaxSec.z) {
+            tCur = tMaxSec.y; tMaxSec.y += tDeltaSec.y; sec.y += stepSign.y;
+        } else {
+            tCur = tMaxSec.z; tMaxSec.z += tDeltaSec.z; sec.z += stepSign.z;
+        }
+        if (any(lessThan(sec, ivec3(0))) ||
+            sec.x >= int(pc.dimSecX) || sec.y >= int(pc.dimSecY) || sec.z >= int(pc.dimSecZ) ||
+            tCur > 512.0) {
+            break;
+        }
+    }
+    return 1.0;
+}
+
+void evalCornerAoLight(ivec3 front, ivec3 t1, ivec3 t2, bool useSmoothLight, uint selfLight,
+                       out float outAo, out float outBlk, out float outSky) {
+    bool o1 = isVoxelOccluding(front + t1);
+    bool o2 = isVoxelOccluding(front + t2);
+    bool oCr = isVoxelOccluding(front + t1 + t2);
+    uint aoIdx = (o1 && o2) ? 0u : (3u - ((o1 ? 1u : 0u) + (o2 ? 1u : 0u) + (oCr ? 1u : 0u)));
+    outAo = kAoTable[aoIdx];
+
+    if (!useSmoothLight) {
+        outBlk = float(selfLight & 0xFu);
+        outSky = float(selfLight >> 4u);
+        return;
+    }
+
+    uint l0 = sampleWorldLight(front);
+    uint l1 = o1 ? l0 : sampleWorldLight(front + t1);
+    uint l2 = o2 ? l0 : sampleWorldLight(front + t2);
+    uint lCr = (o1 && o2) ? l0 : (oCr ? l0 : sampleWorldLight(front + t1 + t2));
+    float skyAvg = float((l0 >> 4u) + (l1 >> 4u) + (l2 >> 4u) + (lCr >> 4u)) * 0.25;
+    float blkAvg = float((l0 & 0xFu) + (l1 & 0xFu) + (l2 & 0xFu) + (lCr & 0xFu)) * 0.25;
+    outSky = max(skyAvg, float(selfLight >> 4u));
+    outBlk = max(blkAvg, float(selfLight & 0xFu));
+}
+
+void computeVanillaAoAndLight(HitInfo hit, out float outAo, out vec2 outLight) {
+    bool hasLights = (pc.flags & 2u) != 0u;
+    uint selfL = hasLights ? sampleWorldLight(hit.vox) : 0xF0u;
+    if (hit.dir >= 6u) {
+        outAo = 1.0;
+        if (!hasLights) {
+            outLight = vec2(0.5 / 16.0, 15.5 / 16.0);
+        } else {
+            outLight = vec2((float(selfL & 0xFu) + 0.5) / 16.0, (float(selfL >> 4u) + 0.5) / 16.0);
+        }
+        return;
+    }
+    ivec3 n = kNormals[hit.dir];
+    ivec3 front = hit.vox + n;
+
+    if (!hasLights && hit.isWater) {
+        outAo = 1.0;
+        outLight = vec2(0.5 / 16.0, 15.5 / 16.0);
+        return;
+    }
+
+    ivec3 axisU, axisV;
+    float fu, fv;
+    if (hit.dir < 2u) {
+        axisU = ivec3(0, 1, 0);
+        axisV = ivec3(0, 0, 1);
+        fu = hit.localPos.y;
+        fv = hit.localPos.z;
+    } else if (hit.dir < 4u) {
+        axisU = ivec3(1, 0, 0);
+        axisV = ivec3(0, 0, 1);
+        fu = hit.localPos.x;
+        fv = hit.localPos.z;
+    } else {
+        axisU = ivec3(1, 0, 0);
+        axisV = ivec3(0, 1, 0);
+        fu = hit.localPos.x;
+        fv = hit.localPos.y;
+    }
+
+    bool smoothLight = hasLights && !hit.isCustomOrCross;
+    uint selfFloor = hit.isCustomOrCross ? selfL : 0u;
+
+    float ao00, ao10, ao01, ao11;
+    float b00, b10, b01, b11;
+    float s00, s10, s01, s11;
+    evalCornerAoLight(front, -axisU, -axisV, hasLights, selfFloor, ao00, b00, s00);
+    evalCornerAoLight(front,  axisU, -axisV, hasLights, selfFloor, ao10, b10, s10);
+    evalCornerAoLight(front, -axisU,  axisV, hasLights, selfFloor, ao01, b01, s01);
+    evalCornerAoLight(front,  axisU,  axisV, hasLights, selfFloor, ao11, b11, s11);
+
+    outAo = mix(mix(ao00, ao10, fu), mix(ao01, ao11, fu), fv);
+    if (!hasLights) {
+        outLight = vec2(0.5 / 16.0, 15.5 / 16.0);
+    } else if (!smoothLight) {
+        uint fl = sampleWorldLight(front);
+        float blk = float(max(selfL & 0xFu, fl & 0xFu));
+        float sky = float(max(selfL >> 4u, fl >> 4u));
+        outLight = vec2((blk + 0.5) / 16.0, (sky + 0.5) / 16.0);
+    } else {
+        float blk = mix(mix(b00, b10, fu), mix(b01, b11, fu), fv);
+        float sky = mix(mix(s00, s10, fu), mix(s01, s11, fu), fv);
+        outLight = vec2((blk + 0.5) / 16.0, (sky + 0.5) / 16.0);
+    }
+}
+
+vec3 rayDirForUv(vec2 uv) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 pNear = ubo.invViewProj * vec4(ndc, 1.0, 1.0);
+    vec4 pFar  = ubo.invViewProj * vec4(ndc, 0.0, 1.0);
+    return normalize((pFar.xyz / pFar.w) - (pNear.xyz / pNear.w));
+}
+
+vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
+    if (pc.dimSecX == 0u || pc.dimSecY == 0u || pc.dimSecZ == 0u) {
+        return evaluateSky(rd);
+    }
+
+    vec3 safeRd = vec3(
+        abs(rd.x) < 1e-7 ? (rd.x >= 0.0 ? 1e-7 : -1e-7) : rd.x,
+        abs(rd.y) < 1e-7 ? (rd.y >= 0.0 ? 1e-7 : -1e-7) : rd.y,
+        abs(rd.z) < 1e-7 ? (rd.z >= 0.0 ? 1e-7 : -1e-7) : rd.z
+    );
+    vec3 invRd = 1.0 / safeRd;
+
+    vec3 worldMin = vec3(0.0);
+    vec3 worldMax = vec3(float(pc.dimSecX) * 16.0, float(pc.dimSecY) * 16.0, float(pc.dimSecZ) * 16.0);
+    if (ubo.sliceBounds.z > 0.5) {
+        worldMin.y = max(worldMin.y, ubo.sliceBounds.x - float(pc.minSecY) * 16.0);
+        worldMax.y = min(worldMax.y, ubo.sliceBounds.y + 1.0 - float(pc.minSecY) * 16.0);
+    }
+
+    vec3 t0s = (worldMin - ro) * invRd;
+    vec3 t1s = (worldMax - ro) * invRd;
+    vec3 tSm = min(t0s, t1s);
+    vec3 tLg = max(t0s, t1s);
+    float tEnter = max(max(tSm.x, max(tSm.y, tSm.z)), 0.0);
+    float maxRange = max(ubo.camFract.w * 2.5, 8192.0);
+    float tExit  = min(min(tLg.x, min(tLg.y, tLg.z)), maxRange);
+
+    if (tExit <= tEnter) {
+        return evaluateSky(rd);
+    }
+
+    ivec3 stepSign = ivec3(rd.x >= 0.0 ? 1 : -1, rd.y >= 0.0 ? 1 : -1, rd.z >= 0.0 ? 1 : -1);
+    ivec3 posStep = ivec3(greaterThan(stepSign, ivec3(0)));
+    vec3 tDeltaSec = abs(invRd) * 16.0;
+    vec3 tDeltaSub = abs(invRd) * 4.0;
+    vec3 tDeltaVox = abs(invRd);
+
+    vec3 pStart = ro + rd * (tEnter + 1e-4);
+    ivec3 sec = clamp(ivec3(floor(pStart / 16.0)), ivec3(0), ivec3(pc.dimSecX, pc.dimSecY, pc.dimSecZ) - 1);
+    vec3 tMaxSec = (vec3((sec + posStep) * 16) - ro) * invRd;
+
+    float tCur = tEnter;
+    uint dir;
+    if (tEnter > 0.0) {
+        if (tSm.x >= tSm.y && tSm.x >= tSm.z) dir = (rd.x >= 0.0) ? 1u : 0u;
+        else if (tSm.y >= tSm.z)             dir = (rd.y >= 0.0) ? 3u : 2u;
+        else                                 dir = (rd.z >= 0.0) ? 5u : 4u;
+    } else {
+        vec3 ard = abs(rd);
+        if (ard.x >= ard.y && ard.x >= ard.z) dir = (rd.x >= 0.0) ? 1u : 0u;
+        else if (ard.y >= ard.z)              dir = (rd.y >= 0.0) ? 3u : 2u;
+        else                                  dir = (rd.z >= 0.0) ? 5u : 4u;
+    }
+
+    bool volumetricTrans = (pc.flags & 4u) != 0u;
+    TransState ts;
+    ts.prevSid = 0u;
+    ts.prevLayer = 0u;
+    ts.accum = vec3(0.0);
+    ts.remain = 1.0;
+    ts.firstT = -1.0;
+    ts.medRgb = vec3(0.0);
+    ts.medSigma = 0.0;
+
+    HitInfo hit;
+    hit.hit = false;
+
+    uint maxSteps = max(pc.maxSteps, 1024u);
+    for (uint s = 0u; s < maxSteps; ++s) {
+        float tNext = min(min(tMaxSec.x, min(tMaxSec.y, tMaxSec.z)), tExit);
+        int entry = getSectionEntry(sec);
+        if (entry != 0) {
+            if (entry < 0) {
+                uint uniformSid = uint(-(entry + 1));
+                uint uLayer = blocks[uniformSid].meta & 0xFu;
+                uint boxCount = blocks[uniformSid].bakedQuadCount;
+                if (boxCount == 0u && uLayer == 1u) {
+                    if (testVoxelHit(ro, rd, invRd, rdDx, rdDy, sec * 16, uniformSid, tCur, dir, tNext,
+                                     volumetricTrans, ts, hit)) {
+                        break;
+                    }
+                } else if (boxCount == 0u && (uLayer == 4u || uLayer == 5u)) {
+                    bool skipUniformTrans = ((uLayer == 4u && ts.prevLayer == 4u) ||
+                                             (((blocks[uniformSid].meta >> 5u) & 1u) != 0u && uniformSid == ts.prevSid));
+                    if (skipUniformTrans) {
+                        if (volumetricTrans) {
+                            ivec3 midGv = clamp(ivec3(floor(ro + rd * ((tCur + tNext) * 0.5))), sec * 16, sec * 16 + 15);
+                            if (integrateMediumStep(max(tNext - tCur, 0.0), midGv, dir, uniformSid, uLayer, ts, hit)) {
+                                break;
+                            }
+                        }
+                    } else {
+                        float uHitT = tCur;
+                        uint uHitDir = dir;
+                        bool uOk = true;
+                        if (uLayer == 4u) {
+                            uint abvSid = sampleWorldVoxelState(sec * 16 + ivec3(0, 16, 0));
+                            if ((blocks[abvSid].meta & 0xFu) != 4u) {
+                                vec3 b0 = vec3(sec * 16);
+                                vec3 b1 = b0 + vec3(16.0, 15.875, 16.0);
+                                vec3 t0 = (b0 - ro) * invRd;
+                                vec3 t1 = (b1 - ro) * invRd;
+                                vec3 tS = min(t0, t1);
+                                vec3 tL = max(t0, t1);
+                                float tn = max(tS.x, max(tS.y, tS.z));
+                                float tf = min(tL.x, min(tL.y, tL.z));
+                                if (tf <= max(tn, 0.0)) {
+                                    uOk = false;
+                                } else {
+                                    uHitT = max(tn, 0.0);
+                                    if (tn > 0.0) {
+                                        if (tn == tS.x)      uHitDir = (invRd.x >= 0.0) ? 1u : 0u;
+                                        else if (tn == tS.y) uHitDir = (invRd.y >= 0.0) ? 3u : 2u;
+                                        else                 uHitDir = (invRd.z >= 0.0) ? 5u : 4u;
+                                    }
+                                }
+                            }
+                        }
+                        if (uOk) {
+                            ivec3 entryGv = clamp(ivec3(floor(ro + rd * (uHitT + 1e-4))), sec * 16, sec * 16 + 15);
+                            if (testVoxelHit(ro, rd, invRd, rdDx, rdDy, entryGv, uniformSid, uHitT, uHitDir, tNext,
+                                             volumetricTrans, ts, hit)) {
+                                break;
+                            }
+                        }
+                    }
+                } else if (uLayer != 0u) {
+                    if (marchBrick(ro, rd, invRd, rdDx, rdDy, stepSign, posStep, tDeltaSub, tDeltaVox,
+                                   sec, entry, tCur, tNext, dir, volumetricTrans, ts, hit)) {
+                        break;
+                    }
+                } else {
+                    resetTransMedia(ts);
+                }
+            } else {
+                if (marchBrick(ro, rd, invRd, rdDx, rdDy, stepSign, posStep, tDeltaSub, tDeltaVox,
+                               sec, entry, tCur, tNext, dir, volumetricTrans, ts, hit)) {
+                    break;
+                }
+            }
+        } else {
+            resetTransMedia(ts);
+        }
+
+        if (tMaxSec.x <= tMaxSec.y && tMaxSec.x <= tMaxSec.z) {
+            tCur = tMaxSec.x;
+            tMaxSec.x += tDeltaSec.x;
+            sec.x += stepSign.x;
+            dir = (stepSign.x > 0) ? 1u : 0u;
+        } else if (tMaxSec.y <= tMaxSec.z) {
+            tCur = tMaxSec.y;
+            tMaxSec.y += tDeltaSec.y;
+            sec.y += stepSign.y;
+            dir = (stepSign.y > 0) ? 3u : 2u;
+        } else {
+            tCur = tMaxSec.z;
+            tMaxSec.z += tDeltaSec.z;
+            sec.z += stepSign.z;
+            dir = (stepSign.z > 0) ? 5u : 4u;
+        }
+        if (tCur >= tExit || any(lessThan(sec, ivec3(0))) ||
+            sec.x >= int(pc.dimSecX) || sec.y >= int(pc.dimSecY) || sec.z >= int(pc.dimSecZ)) {
+            break;
+        }
+    }
+
+    vec3 skyRgb = evaluateSky(rd);
+    if (!hit.hit) {
+        if (ts.firstT >= 0.0) {
+            vec3 relPos = (ro - baseRo) + rd * ts.firstT;
+            float cylDist = max(length(relPos.xz), abs(relPos.y));
+            float fogStart = ubo.fogColor.w;
+            float fogEnd = max(ubo.skyZenith.w, fogStart + 1.0);
+            float fogFactor = clamp((cylDist - fogStart) / (fogEnd - fogStart), 0.0, 1.0);
+            fogFactor *= fogFactor;
+            return mix(ts.accum + ts.remain * skyRgb, ubo.fogColor.rgb, fogFactor);
+        }
+        return skyRgb;
+    }
+
+    float dirShade = (hit.dir < 6u) ? kDirShade[hit.dir] : 1.0;
+    float ao;
+    vec2 lightUv;
+    computeVanillaAoAndLight(hit, ao, lightUv);
+    vec3 lm = texture(uLightmap, lightUv).rgb;
+    vec3 lit = hit.albedo.rgb * lm * dirShade * ao;
+
+    if ((pc.flags & 1u) != 0u) {
+        vec3 sunD = normalize(ubo.sunDir.xyz);
+        vec3 hitNormal = (hit.dir < 6u) ? vec3(kNormals[hit.dir]) : vec3(0.0, 1.0, 0.0);
+        float ndotl = dot(hitNormal, sunD);
+        if (sunD.y > 0.05 && ndotl > 0.0 && hit.t < 512.0) {
+            vec3 shadowRo = ro + rd * hit.t + hitNormal * 0.025;
+            float shadow = traceShadowRay(shadowRo, sunD, hit.vox);
+            float shadowFade = 1.0 - smoothstep(384.0, 512.0, hit.t);
+            lit *= mix(1.0, mix(0.65, 1.0, shadow), shadowFade);
+        } else if (ndotl <= 0.0) {
+            lit *= 0.85;
+        }
+    }
+
+    vec3 composited = ts.accum + ts.remain * lit;
+    float finalT = (ts.firstT >= 0.0 && ts.firstT < hit.t) ? ts.firstT : hit.t;
+    vec3 hitRelPos = (ro - baseRo) + rd * finalT;
+
+    float cylDist = max(length(hitRelPos.xz), abs(hitRelPos.y));
+    float fogStart = ubo.fogColor.w;
+    float fogEnd = max(ubo.skyZenith.w, fogStart + 1.0);
+    float fogFactor = clamp((cylDist - fogStart) / (fogEnd - fogStart), 0.0, 1.0);
+    fogFactor *= fogFactor;
+
+    return mix(composited, ubo.fogColor.rgb, fogFactor);
+}
+
+vec3 traceSample(vec2 uv, float diffScale) {
+    vec3 baseRo = vec3(ubo.camSec.xyz - ivec3(pc.minSecX, pc.minSecY, pc.minSecZ)) * 16.0 + ubo.camFract.xyz;
+    if ((pc.flags & 8u) != 0u) {
+        vec2 ndc = uv * 2.0 - 1.0;
+        vec3 fwd = normalize(ubo.frustumPlanes[0].xyz);
+        vec3 right = normalize(ubo.frustumPlanes[1].xyz);
+        vec3 up = normalize(ubo.frustumPlanes[2].xyz);
+        float halfH = ubo.lodParams.x;
+        float aspect = ubo.lodParams.y;
+        vec3 ro = baseRo + right * (ndc.x * halfH * aspect) - up * (ndc.y * halfH);
+        vec3 dPdx = right * ((2.0 * halfH * aspect / float(pc.width)) * diffScale);
+        vec3 dPdy = -up * ((2.0 * halfH / float(pc.height)) * diffScale);
+        return traceRay(ro, baseRo, fwd, dPdx, dPdy);
+    }
+    vec3 rd = rayDirForUv(uv);
+    vec3 rdDx = (rayDirForUv(uv + vec2(1.0 / float(pc.width), 0.0)) - rd) * diffScale;
+    vec3 rdDy = (rayDirForUv(uv + vec2(0.0, 1.0 / float(pc.height))) - rd) * diffScale;
+    return traceRay(baseRo, baseRo, rd, rdDx, rdDy);
+}
+
+void main() {
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y + pc.pad0;
+    if (px >= pc.width || py >= pc.height) {
+        return;
+    }
+
+    vec2 invRes = vec2(1.0 / float(pc.width), 1.0 / float(pc.height));
+    vec3 rgbSum = vec3(0.0);
+    float sampleCount = 1.0;
+
+    if (pc.ssaa <= 1u) {
+        vec2 uv = (vec2(float(px), float(py)) + vec2(0.5)) * invRes;
+        rgbSum = traceSample(uv, 1.0);
+        sampleCount = 1.0;
+    } else if (pc.ssaa == 2u) {
+        const vec2 rgss4[4] = vec2[4](
+            vec2(0.25,  0.125),
+            vec2(0.875, 0.25),
+            vec2(0.125, 0.75),
+            vec2(0.75,  0.875)
+        );
+        for (int i = 0; i < 4; ++i) {
+            vec2 uv = (vec2(float(px), float(py)) + rgss4[i]) * invRes;
+            rgbSum += traceSample(uv, 0.5);
+        }
+        sampleCount = 4.0;
+    } else {
+        for (int sy = 0; sy < 4; ++sy) {
+            for (int sx = 0; sx < 4; ++sx) {
+                vec2 sub = vec2((float(sx) + 0.5) * 0.25, (float(sy) + 0.5) * 0.25);
+                vec2 uv = (vec2(float(px), float(py)) + sub) * invRes;
+                rgbSum += traceSample(uv, 0.25);
+            }
+        }
+        sampleCount = 16.0;
+    }
+
+    vec3 avgRgb = clamp(rgbSum / sampleCount, 0.0, 1.0);
+    outRgba[gl_GlobalInvocationID.y * pc.width + px] = packUnorm4x8(vec4(avgRgb, 1.0));
+}
