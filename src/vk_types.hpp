@@ -97,6 +97,13 @@ struct alignas(16) BlockRenderInfo {
   uint32_t lodMeta;
   // 6 faces x 5-bit inset (0..15 in 1/16th block units): dir d at bits (d*5 .. d*5+4)
   uint32_t lodFaceInset;
+  // pad[0]=raymarchBoxOffset, pad[1]=raymarchBoxCount,
+  // pad[2]=PBR material packed word:
+  //   bits 0..7: emission (0..255 -> 0..16.0 linear radiance)
+  //   bits 8..15: roughness (0..255 -> 0.02..1.0)
+  //   bits 16..23: metallic (0..255 -> 0.0..1.0)
+  //   bits 24..27: matClass (0=Standard, 1=Glass/Ice, 2=Water, 3=Foliage, 4=EmissiveOverride)
+  //   bits 28..31: emissiveTint (0=Albedo, 1=WarmTorch, 2=SeaCyan, 3=Redstone, 4=Purple, 5=LavaFire)
   uint32_t pad[3];
 };
 static_assert(sizeof(BlockRenderInfo) == 48, "BlockRenderInfo must be 48 bytes");
@@ -108,6 +115,15 @@ static_assert(offsetof(BlockRenderInfo, waterTexLayer) == 24);
 static_assert(offsetof(BlockRenderInfo, lodMeta) == 28);
 static_assert(offsetof(BlockRenderInfo, lodFaceInset) == 32);
 static_assert(offsetof(BlockRenderInfo, pad) == 36);
+
+inline constexpr uint32_t packBlockPbrMaterial(uint8_t emission, uint8_t roughness, uint8_t metallic,
+                                               uint8_t matClass = 0u, uint8_t emissiveTint = 0u) {
+  return static_cast<uint32_t>(emission) |
+         (static_cast<uint32_t>(roughness) << 8) |
+         (static_cast<uint32_t>(metallic) << 16) |
+         ((static_cast<uint32_t>(matClass) & 0xFu) << 24) |
+         ((static_cast<uint32_t>(emissiveTint) & 0xFu) << 28);
+}
 
 inline constexpr uint32_t packBlockLodMeta(uint8_t lodClass, uint8_t lodFaceOccludes,
                                            bool lodCullSameType, bool lodDoubleSided,

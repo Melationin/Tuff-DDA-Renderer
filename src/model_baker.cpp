@@ -244,6 +244,153 @@ bool isLeafBlockName(std::string_view shortName) {
   return shortName.ends_with("_leaves");
 }
 
+uint32_t classifyBlockPbrMaterial(
+    std::string_view shortName,
+    const std::vector<std::pair<std::string, std::string>>& sortedProps) {
+  auto hasProp = [&](std::string_view k, std::string_view v) -> bool {
+    for (const auto& kv : sortedProps) {
+      if (kv.first == k && kv.second == v) return true;
+    }
+    return false;
+  };
+  auto getIntProp = [&](std::string_view k, int defVal) -> int {
+    for (const auto& kv : sortedProps) {
+      if (kv.first == k) return std::atoi(kv.second.c_str());
+    }
+    return defVal;
+  };
+
+  auto hasSub = [&](std::string_view sub) { return shortName.find(sub) != std::string_view::npos; };
+
+  // Water
+  if (shortName == "water" || shortName == "bubble_column") {
+    return packBlockPbrMaterial(0, 12, 0, 2, 0);
+  }
+  // Glass & Ice (dielectric Fresnel reflection + transmission)
+  if (shortName == "glass" || shortName == "glass_pane" || shortName == "tinted_glass" ||
+      shortName.ends_with("_stained_glass") || shortName.ends_with("_stained_glass_pane") ||
+      shortName == "ice" || shortName == "frosted_ice") {
+    return packBlockPbrMaterial(0, 14, 0, 1, 0);
+  }
+  if (shortName == "packed_ice" || shortName == "blue_ice") {
+    return packBlockPbrMaterial(0, 32, 0, 0, 0);
+  }
+
+  // Emissive light sources (emission 0..255 maps to 0..16.0 linear radiance)
+  if (shortName == "sea_lantern" || shortName == "beacon" || shortName == "conduit") {
+    return packBlockPbrMaterial(180, 48, 0, 4, 2); // crisp sea-cyan radiance
+  }
+  if (shortName == "glowstone" || shortName == "shroomlight" || shortName == "jack_o_lantern" ||
+      shortName == "ochre_froglight") {
+    return packBlockPbrMaterial(170, 96, 0, 4, 1); // warm golden radiance
+  }
+  if (shortName == "pearlescent_froglight") {
+    return packBlockPbrMaterial(165, 80, 0, 4, 4); // pearlescent violet-white
+  }
+  if (shortName == "verdant_froglight") {
+    return packBlockPbrMaterial(165, 80, 0, 4, 0); // soft green-white
+  }
+  if (shortName == "end_rod" || shortName == "lantern") {
+    return packBlockPbrMaterial(175, 50, 40, 4, 1);
+  }
+  if (shortName == "soul_lantern" || shortName == "soul_torch" || shortName == "soul_wall_torch" ||
+      shortName == "soul_fire" || shortName == "soul_campfire") {
+    return packBlockPbrMaterial(130, 80, 0, 4, 2);
+  }
+  if (shortName == "lava" || shortName == "fire") {
+    return packBlockPbrMaterial(220, 140, 0, 4, 5);
+  }
+  if (shortName == "torch" || shortName == "wall_torch" ||
+      (shortName == "campfire" && !hasProp("lit", "false"))) {
+    return packBlockPbrMaterial(165, 110, 0, 4, 1);
+  }
+  if (shortName == "redstone_lamp" && hasProp("lit", "true")) {
+    return packBlockPbrMaterial(185, 64, 0, 4, 1);
+  }
+  if ((shortName == "redstone_torch" || shortName == "redstone_wall_torch") && !hasProp("lit", "false")) {
+    return packBlockPbrMaterial(115, 100, 0, 4, 3);
+  }
+  if (shortName == "redstone_wire") {
+    const int pw = getIntProp("power", 0);
+    const uint8_t em = (pw > 0) ? static_cast<uint8_t>(20 + pw * 5) : 0u;
+    return packBlockPbrMaterial(em, 180, 0, 0, 3);
+  }
+  if (shortName == "redstone_block") {
+    return packBlockPbrMaterial(42, 70, 20, 0, 3);
+  }
+  if ((shortName == "furnace" || shortName == "blast_furnace" || shortName == "smoker") &&
+      hasProp("lit", "true")) {
+    return packBlockPbrMaterial(95, 160, 0, 0, 1);
+  }
+  if (shortName == "crying_obsidian" || shortName == "nether_portal" ||
+      shortName == "respawn_anchor" || hasSub("amethyst")) {
+    return packBlockPbrMaterial(shortName == "nether_portal" ? 160 : 75, 42, 10, 0, 4);
+  }
+  if (shortName == "magma_block") {
+    return packBlockPbrMaterial(95, 170, 0, 0, 5);
+  }
+  if (shortName == "glow_lichen" || hasSub("candle") || shortName == "copper_bulb") {
+    const bool lit = (shortName == "glow_lichen") || hasProp("lit", "true");
+    return packBlockPbrMaterial(lit ? 110 : 0, 90, hasSub("copper") ? 180 : 0, 0, 1);
+  }
+
+  // Foliage / leaves / plants (subsurface backlit transmission)
+  if (isLeafBlockName(shortName) || shortName == "short_grass" || shortName == "tall_grass" ||
+      shortName == "fern" || shortName == "vine" || shortName == "azalea" ||
+      shortName == "flowering_azalea" || shortName == "moss_block" || shortName == "moss_carpet" ||
+      shortName == "bamboo" || shortName == "sugar_cane" || shortName == "lily_pad") {
+    return packBlockPbrMaterial(0, 215, 0, 3, 0);
+  }
+
+  // Metals (high metallic + low roughness)
+  if (hasSub("gold") || hasSub("raw_gold")) {
+    return packBlockPbrMaterial(0, 45, 235, 0, 0);
+  }
+  if (shortName == "iron_block" || shortName == "iron_bars" || shortName == "iron_door" ||
+      shortName == "iron_trapdoor" || shortName == "heavy_weighted_pressure_plate" ||
+      shortName == "chain" || shortName == "anvil" || shortName == "hopper" ||
+      shortName == "cauldron" || hasSub("rail") || shortName == "lightning_rod") {
+    return packBlockPbrMaterial(0, 65, 215, 0, 0);
+  }
+  if (hasSub("copper")) {
+    const bool oxidized = hasSub("oxidized") || hasSub("weathered");
+    return packBlockPbrMaterial(0, oxidized ? 140 : 60, oxidized ? 110 : 225, 0, 0);
+  }
+  if (hasSub("netherite")) {
+    return packBlockPbrMaterial(0, 75, 210, 0, 0);
+  }
+
+  // Gems & polished glossy materials
+  if (hasSub("diamond") || hasSub("emerald") || hasSub("lapis") || shortName == "obsidian") {
+    return packBlockPbrMaterial(0, 36, 25, 0, 0);
+  }
+  if (hasSub("quartz") || hasSub("polished_") || hasSub("glazed_terracotta") ||
+      hasSub("prismarine") || hasSub("purpur") || shortName == "smooth_stone" ||
+      shortName == "smooth_stone_slab") {
+    return packBlockPbrMaterial(0, 72, 0, 0, 0);
+  }
+  if (hasSub("concrete") && !hasSub("powder")) {
+    return packBlockPbrMaterial(0, 110, 0, 0, 0);
+  }
+  if (hasSub("terracotta")) {
+    return packBlockPbrMaterial(0, 155, 0, 0, 0);
+  }
+  if (hasSub("wool") || hasSub("carpet") || shortName == "snow_block" || shortName == "snow" ||
+      shortName == "sand" || shortName == "red_sand" || shortName == "dirt" ||
+      shortName == "grass_block" || shortName == "gravel" || shortName == "clay" ||
+      shortName == "soul_sand" || shortName == "mud") {
+    return packBlockPbrMaterial(0, 235, 0, 0, 0);
+  }
+  if (hasSub("planks") || hasSub("log") || hasSub("wood") || hasSub("chest") ||
+      hasSub("barrel") || hasSub("bookshelf") || hasSub("sign") || hasSub("slab") ||
+      hasSub("stairs") || hasSub("fence") || hasSub("door") || hasSub("trapdoor")) {
+    return packBlockPbrMaterial(0, 175, 0, 0, 0);
+  }
+
+  // Default stone/brick matte-satin dielectric
+  return packBlockPbrMaterial(0, 185, 0, 0, 0);
+}
+
 RaymarchBoxGpu buildRaymarchBoxGpu(
     Vec3 bMin, Vec3 bMax,
     const std::array<uint16_t, 6>& faceTexIn, uint16_t fallbackTex,
@@ -634,6 +781,8 @@ uint16_t ModelBaker::internSyntheticFastBlock(RenderBlockId id) {
       stateNames_[idx] = key.substr(0, bar);
       stateDescriptions_[idx] = key.substr(0, bar) + "[" + key.substr(bar + 1) + "]";
     }
+    const std::string shortKey = stripMinecraftNs(stateNames_[idx]);
+    info.pad[2] = classifyBlockPbrMaterial(shortKey, {});
   }
   return idx;
 }
@@ -2070,6 +2219,7 @@ uint16_t ModelBaker::internBlockState(
     newQuarterWeight = 0u;
   }
 
+  info.pad[2] = classifyBlockPbrMaterial(shortName, sorted);
   blockInfos_.push_back(info);
   lodQuarterWeights_.push_back(newQuarterWeight);
   stateNames_.push_back(normName);

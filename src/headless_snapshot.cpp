@@ -41,6 +41,32 @@ struct SnapshotPushConstants {
 };
 static_assert(sizeof(SnapshotPushConstants) == 48, "SnapshotPushConstants must be 48 bytes");
 
+struct PathTracePushConstants {
+  int32_t minSecX, minSecY, minSecZ;
+  uint32_t dimSecX, dimSecY, dimSecZ;
+  uint32_t width;
+  uint32_t height;
+  uint32_t yOffset;
+  uint32_t bandRows;
+  uint32_t sampleStart;
+  uint32_t sampleCount;
+  uint32_t maxBounces;
+  uint32_t flags; // bit 0: ortho, bit 1: sliceEnabled
+};
+static_assert(sizeof(PathTracePushConstants) == 56, "PathTracePushConstants must be 56 bytes");
+
+struct PathTraceResolvePC {
+  uint32_t width;
+  uint32_t bandRows;
+  uint32_t mode;     // 0 = A-Trous denoise, 1 = ACES Filmic resolve
+  uint32_t stepSize; // 1, 2, 4
+  float invTotalSpp;
+  float exposure;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+static_assert(sizeof(PathTraceResolvePC) == 32, "PathTraceResolvePC must be 32 bytes");
+
 struct AllocatedBuffer {
   VkBuffer buffer = VK_NULL_HANDLE;
   VmaAllocation allocation = VK_NULL_HANDLE;
@@ -87,24 +113,27 @@ std::filesystem::path resolveExeDir() {
   return std::filesystem::path(buf).parent_path();
 }
 
-std::filesystem::path resolveSnapshotShaderPath(const std::filesystem::path& shaderDir) {
-  constexpr const char* kName = "raymarch_snapshot.comp.spv";
+std::filesystem::path resolveShaderPathByName(const std::filesystem::path& shaderDir, const char* fileName) {
   std::error_code ec;
   if (!shaderDir.empty()) {
-    const auto p = shaderDir / kName;
+    const auto p = shaderDir / fileName;
     if (std::filesystem::exists(p, ec)) {
       return p;
     }
   }
   const auto exeDir = resolveExeDir();
-  for (const auto& cand : {exeDir / "shaders" / kName,
-                            exeDir / kName,
-                            std::filesystem::current_path() / "shaders" / kName}) {
+  for (const auto& cand : {exeDir / "shaders" / fileName,
+                            exeDir / fileName,
+                            std::filesystem::current_path() / "shaders" / fileName}) {
     if (std::filesystem::exists(cand, ec)) {
       return cand;
     }
   }
-  return shaderDir.empty() ? (exeDir / "shaders" / kName) : (shaderDir / kName);
+  return shaderDir.empty() ? (exeDir / "shaders" / fileName) : (shaderDir / fileName);
+}
+
+std::filesystem::path resolveSnapshotShaderPath(const std::filesystem::path& shaderDir) {
+  return resolveShaderPathByName(shaderDir, "raymarch_snapshot.comp.spv");
 }
 
 void cmdBufferBarrier(VkCommandBuffer cmd,
@@ -243,11 +272,24 @@ struct HeadlessCtx {
   AllocatedBuffer outPixelBuffer;
   AllocatedBuffer readbackBuffer;
 
+  // Path tracer band buffers & pipelines (allocated only when cfg.pathTrace == true)
+  AllocatedBuffer ptDiffA;
+  AllocatedBuffer ptDiffB;
+  AllocatedBuffer ptSpecEmiss;
+  AllocatedBuffer ptGbufAlbedo;
+  AllocatedBuffer ptGbufNormDepth;
+
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
   VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
   VkDescriptorPool descPool = VK_NULL_HANDLE;
   VkDescriptorSet descSet = VK_NULL_HANDLE;
+
+  VkDescriptorSetLayout ptResolveSetLayout = VK_NULL_HANDLE;
+  VkPipelineLayout ptResolvePipelineLayout = VK_NULL_HANDLE;
+  VkPipeline ptResolvePipeline = VK_NULL_HANDLE;
+  VkDescriptorSet ptResolveSetA2B = VK_NULL_HANDLE;
+  VkDescriptorSet ptResolveSetB2A = VK_NULL_HANDLE;
 
   ~HeadlessCtx() {
     if (device != VK_NULL_HANDLE) {
@@ -271,6 +313,9 @@ struct HeadlessCtx {
 
     if (device != VK_NULL_HANDLE) {
       if (descPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descPool, nullptr);
+      if (ptResolvePipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, ptResolvePipeline, nullptr);
+      if (ptResolvePipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, ptResolvePipelineLayout, nullptr);
+      if (ptResolveSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, ptResolveSetLayout, nullptr);
       if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
       if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
       if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
@@ -283,6 +328,11 @@ struct HeadlessCtx {
 
     destroyImg(blockTexImage);
     destroyImg(lightmapImage);
+    destroyBuf(ptGbufNormDepth);
+    destroyBuf(ptGbufAlbedo);
+    destroyBuf(ptSpecEmiss);
+    destroyBuf(ptDiffB);
+    destroyBuf(ptDiffA);
     destroyBuf(readbackBuffer);
     destroyBuf(outPixelBuffer);
     destroyBuf(uniformBuffer);
@@ -953,6 +1003,206 @@ struct HeadlessCtx {
     return true;
   }
 
+  bool createPathTracePipelines(const std::filesystem::path& shaderDir, std::string& error) {
+    // 1. Path tracer compute pipeline (13 bindings)
+    const VkDescriptorSetLayoutBinding ptBindings[13] = {
+        {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dslci.bindingCount = 13;
+    dslci.pBindings = ptBindings;
+    VkResult res = vkCreateDescriptorSetLayout(device, &dslci, nullptr, &setLayout);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateDescriptorSetLayout(PT) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PathTracePushConstants)};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &setLayout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    res = vkCreatePipelineLayout(device, &plci, nullptr, &pipelineLayout);
+    if (res != VK_SUCCESS) {
+      error = "vkCreatePipelineLayout(PT) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    std::vector<uint32_t> ptCode;
+    if (!readSpirvWords(resolveShaderPathByName(shaderDir, "pathtrace_snapshot.comp.spv"), ptCode, error)) {
+      return false;
+    }
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smci.codeSize = ptCode.size() * sizeof(uint32_t);
+    smci.pCode = ptCode.data();
+    VkShaderModule ptMod = VK_NULL_HANDLE;
+    res = vkCreateShaderModule(device, &smci, nullptr, &ptMod);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateShaderModule(PT) failed: " + vkResultStr(res);
+      return false;
+    }
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = ptMod;
+    cpci.stage.pName = "main";
+    cpci.layout = pipelineLayout;
+    res = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline);
+    vkDestroyShaderModule(device, ptMod, nullptr);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateComputePipelines(PT) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    // 2. Denoise + ACES Filmic resolve pipeline (6 storage buffer bindings)
+    const VkDescriptorSetLayoutBinding resBindings[6] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo rdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    rdsl.bindingCount = 6;
+    rdsl.pBindings = resBindings;
+    res = vkCreateDescriptorSetLayout(device, &rdsl, nullptr, &ptResolveSetLayout);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateDescriptorSetLayout(PTResolve) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    VkPushConstantRange rpcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PathTraceResolvePC)};
+    VkPipelineLayoutCreateInfo rplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    rplci.setLayoutCount = 1;
+    rplci.pSetLayouts = &ptResolveSetLayout;
+    rplci.pushConstantRangeCount = 1;
+    rplci.pPushConstantRanges = &rpcr;
+    res = vkCreatePipelineLayout(device, &rplci, nullptr, &ptResolvePipelineLayout);
+    if (res != VK_SUCCESS) {
+      error = "vkCreatePipelineLayout(PTResolve) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    std::vector<uint32_t> resCode;
+    if (!readSpirvWords(resolveShaderPathByName(shaderDir, "pathtrace_resolve.comp.spv"), resCode, error)) {
+      return false;
+    }
+    VkShaderModuleCreateInfo rsmci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    rsmci.codeSize = resCode.size() * sizeof(uint32_t);
+    rsmci.pCode = resCode.data();
+    VkShaderModule rMod = VK_NULL_HANDLE;
+    res = vkCreateShaderModule(device, &rsmci, nullptr, &rMod);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateShaderModule(PTResolve) failed: " + vkResultStr(res);
+      return false;
+    }
+    VkComputePipelineCreateInfo rcpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    rcpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    rcpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    rcpci.stage.module = rMod;
+    rcpci.stage.pName = "main";
+    rcpci.layout = ptResolvePipelineLayout;
+    res = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &rcpci, nullptr, &ptResolvePipeline);
+    vkDestroyShaderModule(device, rMod, nullptr);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateComputePipelines(PTResolve) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    // 3. Descriptor pool & sets (1 PT set + 2 Resolve ping-pong sets)
+    const VkDescriptorPoolSize poolSizes[3] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 22},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+    };
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = 3;
+    dpci.poolSizeCount = 3;
+    dpci.pPoolSizes = poolSizes;
+    res = vkCreateDescriptorPool(device, &dpci, nullptr, &descPool);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateDescriptorPool(PT) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    const VkDescriptorSetLayout layouts[3] = {setLayout, ptResolveSetLayout, ptResolveSetLayout};
+    VkDescriptorSet sets[3]{};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = descPool;
+    dsai.descriptorSetCount = 3;
+    dsai.pSetLayouts = layouts;
+    res = vkAllocateDescriptorSets(device, &dsai, sets);
+    if (res != VK_SUCCESS) {
+      error = "vkAllocateDescriptorSets(PT) failed: " + vkResultStr(res);
+      return false;
+    }
+    descSet = sets[0];
+    ptResolveSetA2B = sets[1];
+    ptResolveSetB2A = sets[2];
+
+    const VkDescriptorBufferInfo uboInfo{uniformBuffer.buffer, 0, uniformBuffer.size};
+    const VkDescriptorBufferInfo gridInfo{raymarchGridBuffer.buffer, 0, raymarchGridBuffer.size};
+    const VkDescriptorBufferInfo maskInfo{raymarchMaskBuffer.buffer, 0, raymarchMaskBuffer.size};
+    const VkDescriptorBufferInfo voxelInfo{raymarchVoxelBuffer.buffer, 0, raymarchVoxelBuffer.size};
+    const VkDescriptorBufferInfo blockInfo{blockInfoBuffer.buffer, 0, blockInfoBuffer.size};
+    const VkDescriptorBufferInfo boxInfo{raymarchBoxBuffer.buffer, 0, raymarchBoxBuffer.size};
+    const VkDescriptorImageInfo texInfo{blockTexSampler, blockTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo lmInfo{lightmapSampler, lightmapImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorBufferInfo lightInfo{raymarchLightBuffer.buffer, 0, raymarchLightBuffer.size};
+    const VkDescriptorBufferInfo diffAInfo{ptDiffA.buffer, 0, ptDiffA.size};
+    const VkDescriptorBufferInfo diffBInfo{ptDiffB.buffer, 0, ptDiffB.size};
+    const VkDescriptorBufferInfo specInfo{ptSpecEmiss.buffer, 0, ptSpecEmiss.size};
+    const VkDescriptorBufferInfo albInfo{ptGbufAlbedo.buffer, 0, ptGbufAlbedo.size};
+    const VkDescriptorBufferInfo ndInfo{ptGbufNormDepth.buffer, 0, ptGbufNormDepth.size};
+    const VkDescriptorBufferInfo outInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
+
+    const VkWriteDescriptorSet writes[25] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gridInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &maskInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &voxelInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &blockInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &boxInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &texInfo, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfo, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lightInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 9, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffAInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
+
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffAInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffBInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
+
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffBInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffAInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
+    };
+    vkUpdateDescriptorSets(device, 25, writes, 0, nullptr);
+    return true;
+  }
+
   double queryDeviceLocalUsedMB() const {
     if (!allocator || !physicalDevice) {
       return 0.0;
@@ -1031,9 +1281,15 @@ bool runHeadlessRaymarchSnapshots(
   // Immediately release CPU-side raymarch arrays now that all GPU buffers are resident!
   rmWorld.clearCpuData();
 
-  // Allocate only a single row-band buffer (<= 1080 rows, <= 128 MB even at 32K!) and stream directly to PNG
-  constexpr uint32_t kMaxBandRows = 1080u;
-  const uint32_t bandCapacityRows = std::min<uint32_t>(cfg.height, kMaxBandRows);
+  // Allocate only a single row-band buffer and stream directly to PNG
+  uint32_t maxBandRows = 1080u;
+  if (cfg.pathTrace) {
+    // Keep 5 vec4 HDR band buffers + output <= ~192 MB VRAM even at 8K/16K!
+    const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 84ull;
+    const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (192ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
+    maxBandRows = std::clamp(capByVram, 64u, 540u);
+  }
+  const uint32_t bandCapacityRows = std::min<uint32_t>(cfg.height, maxBandRows);
   const VkDeviceSize maxBandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 4ull;
   if (!ctx.createBuffer(sizeof(FrameUniforms),
                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -1052,8 +1308,22 @@ bool runHeadlessRaymarchSnapshots(
     return false;
   }
 
-  if (!ctx.createComputePipeline(cfg.shaderDir, outError)) {
-    return false;
+  if (cfg.pathTrace) {
+    const VkDeviceSize vec4BandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 16ull;
+    if (!ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffA, outError) ||
+        !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffB, outError) ||
+        !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptSpecEmiss, outError) ||
+        !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufAlbedo, outError) ||
+        !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufNormDepth, outError)) {
+      return false;
+    }
+    if (!ctx.createPathTracePipelines(cfg.shaderDir, outError)) {
+      return false;
+    }
+  } else {
+    if (!ctx.createComputePipeline(cfg.shaderDir, outError)) {
+      return false;
+    }
   }
 
   const auto uploadEnd = std::chrono::steady_clock::now();
@@ -1141,6 +1411,11 @@ bool runHeadlessRaymarchSnapshots(
 
     glm::vec3 sunDir{}, horizonFog{}, zenith{};
     computeSkyAndFogColors(cfg.timeOfDay, sunDir, horizonFog, zenith);
+    if (cfg.customSun) {
+      const float az = glm::radians(cfg.sunAzimuthDeg);
+      const float el = glm::radians(cfg.sunElevationDeg);
+      sunDir = glm::normalize(glm::vec3(std::cos(az) * std::cos(el), std::sin(el), std::sin(az) * std::cos(el)));
+    }
     const float fogStart = std::max(16.0f, view.renderDistanceBlocks * 0.72f);
     const float fogEnd = std::max(fogStart + 16.0f, view.renderDistanceBlocks * 0.98f);
 
@@ -1159,11 +1434,13 @@ bool runHeadlessRaymarchSnapshots(
     ubo.sliceBounds[0] = static_cast<float>(cfg.slice.minY);
     ubo.sliceBounds[1] = static_cast<float>(cfg.slice.maxY);
     ubo.sliceBounds[2] = cfg.slice.enabled ? 1.0f : 0.0f;
+    ubo.lodParams[2] = cfg.ptExposure;
+    ubo.lodParams[3] = 0.022f; // soft sun angular radius (~1.26 deg)
 
     std::memcpy(ctx.uniformBuffer.info.pMappedData, &ubo, sizeof(ubo));
     vmaFlushAllocation(ctx.allocator, ctx.uniformBuffer.allocation, 0, sizeof(ubo));
 
-    // Tile vertically into <= 1080-row bands (prevents Windows 2s TDR AND streams gigapixel 32K/64K PNGs with low VRAM/RAM!)
+    // Tile vertically into bounded-VRAM bands and stream directly to PNG
     StreamingImageWriter imgWriter;
     if (!imgWriter.begin(view.outputPath, cfg.width, cfg.height)) {
       outError = "Failed to initialize streaming PNG writer: " + view.outputPath.string();
@@ -1173,47 +1450,124 @@ bool runHeadlessRaymarchSnapshots(
     const uint32_t viewFlags = pcFlags | (view.orthographic ? 8u : 0u);
     double gpuMs = 0.0;
     double saveMs = 0.0;
-    for (uint32_t yOff = 0u; yOff < cfg.height; yOff += kMaxBandRows) {
-      const uint32_t bandRows = std::min<uint32_t>(kMaxBandRows, cfg.height - yOff);
+    for (uint32_t yOff = 0u; yOff < cfg.height; yOff += maxBandRows) {
+      const uint32_t bandRows = std::min<uint32_t>(maxBandRows, cfg.height - yOff);
       const uint32_t bandGroupsY = (bandRows + 7u) / 8u;
       const VkDeviceSize bandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandRows) * 4ull;
-      const SnapshotPushConstants pc{
-          rmWorld.minSecX, rmWorld.minSecY, rmWorld.minSecZ,
-          rmWorld.dimSecX, rmWorld.dimSecY, rmWorld.dimSecZ,
-          1024u,
-          viewFlags,
-          cfg.width,
-          cfg.height,
-          clampedSsaa,
-          yOff,
-      };
-      if (!ctx.beginCmd(outError)) {
-        return false;
-      }
-      vkCmdResetQueryPool(ctx.cmd, ctx.queryPool, 0, 2);
-      vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
-      vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipelineLayout, 0, 1, &ctx.descSet, 0, nullptr);
-      vkCmdPushConstants(ctx.cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-      vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx.queryPool, 0);
-      vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
-      vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
 
-      cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-      const VkBufferCopy copyRegion{0, 0, bandBytes};
-      vkCmdCopyBuffer(ctx.cmd, ctx.outPixelBuffer.buffer, ctx.readbackBuffer.buffer, 1, &copyRegion);
-      cmdBufferBarrier(ctx.cmd, ctx.readbackBuffer.buffer,
-                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+      if (cfg.pathTrace) {
+        const uint32_t totalSpp = std::max(1u, cfg.ptSpp);
+        const uint32_t sppPerSubmit = (VkDeviceSize(cfg.width) * bandRows > 2'500'000ull) ? 2u : 4u;
+        const uint32_t ptFlags = (view.orthographic ? 1u : 0u) | (cfg.slice.enabled ? 2u : 0u);
 
-      if (!ctx.submitAndWait(outError)) {
-        return false;
-      }
-      uint64_t ts[2]{};
-      if (vkGetQueryPoolResults(ctx.device, ctx.queryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
-                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-        gpuMs += static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx.timestampPeriodNs) * 1e-6;
+        // Progressive multi-submit Monte Carlo accumulation (never triggers Windows 2s TDR!)
+        for (uint32_t sStart = 0u; sStart < totalSpp; sStart += sppPerSubmit) {
+          const uint32_t sCnt = std::min(sppPerSubmit, totalSpp - sStart);
+          const PathTracePushConstants ptPc{
+              rmWorld.minSecX, rmWorld.minSecY, rmWorld.minSecZ,
+              rmWorld.dimSecX, rmWorld.dimSecY, rmWorld.dimSecZ,
+              cfg.width, cfg.height, yOff, bandRows,
+              sStart, sCnt, std::clamp(cfg.ptBounces, 1u, 8u), ptFlags,
+          };
+          if (!ctx.beginCmd(outError)) return false;
+          vkCmdResetQueryPool(ctx.cmd, ctx.queryPool, 0, 2);
+          vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
+          vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipelineLayout, 0, 1, &ctx.descSet, 0, nullptr);
+          vkCmdPushConstants(ctx.cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ptPc), &ptPc);
+          vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx.queryPool, 0);
+          vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+          vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
+          if (!ctx.submitAndWait(outError)) return false;
+          uint64_t ts[2]{};
+          if (vkGetQueryPoolResults(ctx.device, ctx.queryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            gpuMs += static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx.timestampPeriodNs) * 1e-6;
+          }
+        }
+
+        // Edge-preserving A-Trous GI denoiser (3 passes: step 1, 2, 4) + ACES Filmic resolve + readback
+        if (!ctx.beginCmd(outError)) return false;
+        vkCmdResetQueryPool(ctx.cmd, ctx.queryPool, 0, 2);
+        vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx.queryPool, 0);
+        vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.ptResolvePipeline);
+
+        const float invSpp = 1.0f / static_cast<float>(totalSpp);
+        VkDescriptorSet finalSet = ctx.ptResolveSetA2B;
+        if (cfg.ptDenoise) {
+          const uint32_t steps[3] = {1u, 2u, 4u};
+          for (int pass = 0; pass < 3; ++pass) {
+            VkDescriptorSet curSet = (pass % 2 == 0) ? ctx.ptResolveSetA2B : ctx.ptResolveSetB2A;
+            VkBuffer writtenBuf = (pass % 2 == 0) ? ctx.ptDiffB.buffer : ctx.ptDiffA.buffer;
+            const PathTraceResolvePC rPc{cfg.width, bandRows, 0u, steps[pass], invSpp, cfg.ptExposure, 0u, 0u};
+            vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.ptResolvePipelineLayout, 0, 1, &curSet, 0, nullptr);
+            vkCmdPushConstants(ctx.cmd, ctx.ptResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rPc), &rPc);
+            vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+            cmdBufferBarrier(ctx.cmd, writtenBuf,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+          }
+          finalSet = ctx.ptResolveSetB2A; // pass 2 wrote ptDiffB; B2A reads ptDiffB at binding 0!
+        }
+
+        const PathTraceResolvePC finalPc{cfg.width, bandRows, 1u, 1u, invSpp, cfg.ptExposure, 0u, 0u};
+        vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.ptResolvePipelineLayout, 0, 1, &finalSet, 0, nullptr);
+        vkCmdPushConstants(ctx.cmd, ctx.ptResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(finalPc), &finalPc);
+        vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+        vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
+
+        cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        const VkBufferCopy copyRegion{0, 0, bandBytes};
+        vkCmdCopyBuffer(ctx.cmd, ctx.outPixelBuffer.buffer, ctx.readbackBuffer.buffer, 1, &copyRegion);
+        cmdBufferBarrier(ctx.cmd, ctx.readbackBuffer.buffer,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        if (!ctx.submitAndWait(outError)) return false;
+        uint64_t ts[2]{};
+        if (vkGetQueryPoolResults(ctx.device, ctx.queryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+          gpuMs += static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx.timestampPeriodNs) * 1e-6;
+        }
+      } else {
+        const SnapshotPushConstants pc{
+            rmWorld.minSecX, rmWorld.minSecY, rmWorld.minSecZ,
+            rmWorld.dimSecX, rmWorld.dimSecY, rmWorld.dimSecZ,
+            1024u,
+            viewFlags,
+            cfg.width,
+            cfg.height,
+            clampedSsaa,
+            yOff,
+        };
+        if (!ctx.beginCmd(outError)) {
+          return false;
+        }
+        vkCmdResetQueryPool(ctx.cmd, ctx.queryPool, 0, 2);
+        vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
+        vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipelineLayout, 0, 1, &ctx.descSet, 0, nullptr);
+        vkCmdPushConstants(ctx.cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx.queryPool, 0);
+        vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+        vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
+
+        cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        const VkBufferCopy copyRegion{0, 0, bandBytes};
+        vkCmdCopyBuffer(ctx.cmd, ctx.outPixelBuffer.buffer, ctx.readbackBuffer.buffer, 1, &copyRegion);
+        cmdBufferBarrier(ctx.cmd, ctx.readbackBuffer.buffer,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+
+        if (!ctx.submitAndWait(outError)) {
+          return false;
+        }
+        uint64_t ts[2]{};
+        if (vkGetQueryPoolResults(ctx.device, ctx.queryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+          gpuMs += static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx.timestampPeriodNs) * 1e-6;
+        }
       }
 
       vmaInvalidateAllocation(ctx.allocator, ctx.readbackBuffer.allocation, 0, bandBytes);
@@ -1241,9 +1595,15 @@ bool runHeadlessRaymarchSnapshots(
     outStats.totalSaveMs += saveMs;
 
     const std::string tag = view.label.empty() ? ("View " + std::to_string(vi + 1)) : view.label;
-    std::printf("[HeadlessSnapshot] [%s] %ux%u (%ux%u SSAA): GPU %.2f ms, PNG save %.2f ms -> %s\n",
-                tag.c_str(), cfg.width, cfg.height, clampedSsaa, clampedSsaa,
-                gpuMs, saveMs, view.outputPath.string().c_str());
+    if (cfg.pathTrace) {
+      std::printf("[PathTrace] [%s] %ux%u (%u spp, %u bounces%s): GPU %.2f ms, PNG save %.2f ms -> %s\n",
+                  tag.c_str(), cfg.width, cfg.height, cfg.ptSpp, cfg.ptBounces,
+                  cfg.ptDenoise ? ", A-Trous" : "", gpuMs, saveMs, view.outputPath.string().c_str());
+    } else {
+      std::printf("[HeadlessSnapshot] [%s] %ux%u (%ux%u SSAA): GPU %.2f ms, PNG save %.2f ms -> %s\n",
+                  tag.c_str(), cfg.width, cfg.height, clampedSsaa, clampedSsaa,
+                  gpuMs, saveMs, view.outputPath.string().c_str());
+    }
   }
 
   return true;

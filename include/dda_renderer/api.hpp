@@ -41,7 +41,15 @@ struct RenderOptions {
   bool sliceEnabled = false;
   int32_t sliceMinY = -64;
   int32_t sliceMaxY = 384;
-  float timeOfDay = 0.25f;                  // 0.25 = bright noon
+  float timeOfDay = 0.25f;                  // 0.25 = bright noon, 0.0/0.48 = golden hour, 0.75 = night
+  bool pathTrace = false;                   // Enable physically based GPU Monte Carlo Path Tracing
+  uint32_t ptSpp = 32;                      // Path tracing samples per pixel (e.g. 16..256)
+  uint32_t ptBounces = 4;                   // Max indirect bounces (1..8)
+  bool ptDenoise = true;                    // Edge-preserving A-Trous GI denoiser (preserves pixel art)
+  float ptExposure = 1.0f;                  // Filmic exposure multiplier
+  bool customSun = false;                   // Override sun direction from timeOfDay
+  float sunAzimuthDeg = 135.0f;             // Custom sun azimuth in degrees
+  float sunElevationDeg = 38.0f;            // Custom sun elevation in degrees (-20..89)
   size_t memoryLimitMB = 4096;              // Soft/hard process RAM budget in MB (default 4 GB; 0 = unlimited)
   std::optional<CameraOverride> cameraOverride;
 };

@@ -789,6 +789,14 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
   snapCfg.timeOfDay = opts.timeOfDay;
   snapCfg.enableSunShadow = opts.sunShadow;
   snapCfg.volumetricTranslucent = opts.volumetricTranslucent;
+  snapCfg.pathTrace = opts.pathTrace;
+  snapCfg.ptSpp = std::max(1u, opts.ptSpp);
+  snapCfg.ptBounces = std::clamp(opts.ptBounces, 1u, 8u);
+  snapCfg.ptDenoise = opts.ptDenoise;
+  snapCfg.ptExposure = std::max(0.05f, opts.ptExposure);
+  snapCfg.customSun = opts.customSun;
+  snapCfg.sunAzimuthDeg = opts.sunAzimuthDeg;
+  snapCfg.sunElevationDeg = opts.sunElevationDeg;
   snapCfg.slice.enabled = opts.sliceEnabled;
   snapCfg.slice.minY = opts.sliceMinY;
   snapCfg.slice.maxY = opts.sliceMaxY;

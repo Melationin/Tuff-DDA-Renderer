@@ -50,7 +50,13 @@ void printUsage() {
             << "  --shadow                      Enable ray-traced sun shadows (default: OFF)\n"
             << "  --volumetric                  Beer-Lambert homogeneous translucent medium (default: vanilla surface)\n"
             << "  --camera <x,y,z,yaw,pitch>    Manual camera override (yaw/pitch in radians)\n"
-            << "  --time <0..1>                 Time of day (default: 0.25 = noon)\n"
+            << "  --time <0..1>                 Time of day (0.25=noon, 0.48=sunset, 0.75=night)\n"
+            << "  --pathtrace, --pt             Enable GPU Monte Carlo Path Tracing (GI + PBR + shadows)\n"
+            << "  --spp <N>                     Path tracing samples per pixel (default: 32)\n"
+            << "  --bounces <1..8>              Path tracing max indirect bounces (default: 4)\n"
+            << "  --exposure <F>                Path tracing ACES exposure multiplier (default: 1.0)\n"
+            << "  --sun <azDeg,elDeg>           Custom sun azimuth & elevation degrees (e.g. 135,28)\n"
+            << "  --no-denoise                  Disable edge-preserving A-Trous GI denoiser\n"
             << "  --max-ram <MB>                Memory budget in MB (default: 4096 = 4 GB, 0 = unlimited)\n"
             << "  -h, --help                    Show this help\n";
 }
@@ -205,6 +211,36 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
       opts.timeOfDay = std::fmod(std::max(0.0f, std::stof(utf8FromWide(v))), 1.0f);
+    } else if (arg == "--pathtrace" || arg == "--pt") {
+      opts.pathTrace = true;
+      opts.backend = dda::Backend::Gpu;
+    } else if (arg == "--spp") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      opts.ptSpp = static_cast<uint32_t>(std::clamp(std::stoi(utf8FromWide(v)), 1, 4096));
+    } else if (arg == "--bounces") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      opts.ptBounces = static_cast<uint32_t>(std::clamp(std::stoi(utf8FromWide(v)), 1, 8));
+    } else if (arg == "--exposure") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      opts.ptExposure = std::clamp(std::stof(utf8FromWide(v)), 0.05f, 16.0f);
+    } else if (arg == "--no-denoise") {
+      opts.ptDenoise = false;
+    } else if (arg == "--sun") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      const std::string s = utf8FromWide(v);
+      const size_t comma = s.find(',');
+      if (comma == std::string::npos) {
+        err = "Invalid --sun (expected azDeg,elDeg, e.g. 135,28): " + s;
+        freeArgs();
+        return false;
+      }
+      opts.sunAzimuthDeg = std::stof(s.substr(0, comma));
+      opts.sunElevationDeg = std::clamp(std::stof(s.substr(comma + 1)), -20.0f, 89.0f);
+      opts.customSun = true;
     } else if (arg == "--max-ram" || arg == "--memory-limit") {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
@@ -289,9 +325,16 @@ int main() {
             << std::fixed << std::setprecision(2)
             << "Schematic   : " << res.schematicName << " (" << res.sizeX << "x" << res.sizeY << "x" << res.sizeZ
             << ", " << res.regionCount << " regions, " << res.nonAirBlocks << " non-air blocks)\n"
-            << "Backend     : " << res.deviceName << "\n"
-            << "Output      : " << res.width << "x" << res.height << " (" << opts.ssaa << "x" << opts.ssaa
-            << " SSAA, " << res.viewCount << " views)\n"
+            << "Backend     : " << res.deviceName
+            << (opts.pathTrace ? (" [PathTrace " + std::to_string(opts.ptSpp) + " spp, " +
+                                  std::to_string(opts.ptBounces) + " bounces" +
+                                  (opts.ptDenoise ? ", A-Trous]" : ", raw]"))
+                               : "")
+            << "\n"
+            << "Output      : " << res.width << "x" << res.height
+            << (opts.pathTrace ? (" (" + std::to_string(opts.ptSpp) + " spp, ")
+                               : (" (" + std::to_string(opts.ssaa) + "x" + std::to_string(opts.ssaa) + " SSAA, "))
+            << res.viewCount << " views)\n"
             << "Projection  : "
             << (opts.orthographic ? "Orthographic" : "Perspective")
             << " (FOV=" << std::setprecision(1) << opts.fovDeg << " deg, Pitch=" << opts.pitchDeg << " deg)\n"

@@ -41,18 +41,27 @@ if(NOT DDA_USE_ZLIB_NG)
 endif()
 find_package(Threads REQUIRED)
 
-# Compile the single GPU DDA compute shader
-set(DDA_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/raymarch_snapshot.comp")
-set(DDA_SHADER_SPV "${CMAKE_CURRENT_BINARY_DIR}/shaders/raymarch_snapshot.comp.spv")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-add_custom_command(
-  OUTPUT "${DDA_SHADER_SPV}"
-  COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${DDA_SHADER_SRC}" -o "${DDA_SHADER_SPV}"
-  DEPENDS "${DDA_SHADER_SRC}"
-  COMMENT "Compiling Vulkan 1.3 SPIR-V shader raymarch_snapshot.comp"
-  VERBATIM
+# Compile GPU DDA + Path Tracer + Denoise/Resolve compute shaders
+set(DDA_SHADER_LIST
+  raymarch_snapshot.comp
+  pathtrace_snapshot.comp
+  pathtrace_resolve.comp
 )
-add_custom_target(dda_shaders DEPENDS "${DDA_SHADER_SPV}")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+set(DDA_SHADER_SPVS)
+foreach(SH ${DDA_SHADER_LIST})
+  set(SH_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SH}")
+  set(SH_SPV "${CMAKE_CURRENT_BINARY_DIR}/shaders/${SH}.spv")
+  add_custom_command(
+    OUTPUT "${SH_SPV}"
+    COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${SH_SRC}" -o "${SH_SPV}"
+    DEPENDS "${SH_SRC}"
+    COMMENT "Compiling Vulkan 1.3 SPIR-V shader ${SH}"
+    VERBATIM
+  )
+  list(APPEND DDA_SHADER_SPVS "${SH_SPV}")
+endforeach()
+add_custom_target(dda_shaders DEPENDS ${DDA_SHADER_SPVS})
 
 # Static library exposing include/dda_renderer/api.hpp
 add_library(dda_renderer_lib STATIC
@@ -107,6 +116,6 @@ if(MSVC)
 endif()
 add_custom_command(TARGET tuff_dda_render POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tuff_dda_render>/shaders"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DDA_SHADER_SPV}"
-          "$<TARGET_FILE_DIR:tuff_dda_render>/shaders/raymarch_snapshot.comp.spv"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+          "$<TARGET_FILE_DIR:tuff_dda_render>/shaders"
 )

@@ -28,6 +28,14 @@ struct HeadlessSnapshotConfig {
   float timeOfDay = 0.25f;
   bool enableSunShadow = false;
   bool volumetricTranslucent = false;
+  bool pathTrace = false;
+  uint32_t ptSpp = 32;
+  uint32_t ptBounces = 4;
+  bool ptDenoise = true;
+  float ptExposure = 1.0f;
+  bool customSun = false;
+  float sunAzimuthDeg = 135.0f;
+  float sunElevationDeg = 38.0f;
   SliceConfig slice{};
   std::filesystem::path shaderDir;
 };

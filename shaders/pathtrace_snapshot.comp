@@ -1,0 +1,1022 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct BlockRenderInfo {
+    uint faceTex[3];
+    uint meta;
+    uint bakedQuadOffset;
+    uint bakedQuadCount;
+    uint waterTexLayer;
+    uint lodMeta;
+    uint lodFaceInset;
+    uint raymarchBoxOffset;
+    uint raymarchBoxCount;
+    uint pbrMat; // bits 0..7 emission, 8..15 roughness, 16..23 metallic, 24..27 matClass, 28..31 emissiveTint
+};
+
+struct BakedQuadGpu {
+    float pos[12];
+    float uv[8];
+    uint texLayer;
+    uint meta;
+    uint pad0;
+    uint pad1;
+};
+
+layout(std140, set = 0, binding = 0) uniform FrameUniforms {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 frustumPlanes[6];
+    ivec4 camSec;
+    vec4 camFract;
+    vec4 fogColor;
+    vec4 skyZenith;
+    vec4 sunDir;     // xyz = normalized sun dir, w = timeOfDay
+    uvec4 maxDrawsPerPass;
+    uvec4 maxMeshletsPerBin;
+    uvec4 maxCustomDraws;
+    vec4 sliceBounds;
+    vec4 lodParams;  // x = orthoHalfH, y = aspect, z = exposure, w = sunAngularRad
+} ubo;
+
+layout(std430, set = 0, binding = 1) readonly buffer SectionGridBuf { int sectionGrid[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BrickMaskBuf   { uvec4 brickMeta[]; };
+layout(std430, set = 0, binding = 3) readonly buffer BrickVoxelBuf  { uint brickVoxels[]; };
+layout(std430, set = 0, binding = 4) readonly buffer BlockInfoBuf   { BlockRenderInfo blocks[]; };
+layout(std430, set = 0, binding = 5) readonly buffer BakedQuadBuf   { BakedQuadGpu bakedQuads[]; };
+layout(set = 0, binding = 6) uniform sampler2DArray uBlockTex;
+layout(set = 0, binding = 7) uniform sampler2D uLightmap;
+layout(std430, set = 0, binding = 8) readonly buffer BrickLightBuf  { uint brickLights[]; };
+
+// Path tracing progressive accumulation & G-buffer SSBOs (for current horizontal band)
+layout(std430, set = 0, binding = 9)  buffer AccumDiffIrradBuf { vec4 accumDiffIrrad[]; };
+layout(std430, set = 0, binding = 10) buffer AccumSpecEmissBuf { vec4 accumSpecEmiss[]; };
+layout(std430, set = 0, binding = 11) buffer GbufAlbedoBuf     { vec4 gbufAlbedo[]; };
+layout(std430, set = 0, binding = 12) buffer GbufNormDepthBuf  { vec4 gbufNormDepth[]; };
+
+layout(push_constant) uniform PathTracePC {
+    int minSecX;
+    int minSecY;
+    int minSecZ;
+    uint dimSecX;
+    uint dimSecY;
+    uint dimSecZ;
+    uint width;
+    uint height;
+    uint yOffset;
+    uint bandRows;
+    uint sampleStart;
+    uint sampleCount;
+    uint maxBounces;
+    uint flags; // bit 0: ortho, bit 1: sliceEnabled
+} pc;
+
+const float kPi = 3.14159265359;
+const ivec3 kNormals[6] = ivec3[6](
+    ivec3( 1,  0,  0),
+    ivec3(-1,  0,  0),
+    ivec3( 0,  1,  0),
+    ivec3( 0, -1,  0),
+    ivec3( 0,  0,  1),
+    ivec3( 0,  0, -1)
+);
+const float kCrossMin = 0.1464466;
+const float kCrossMax = 0.8535534;
+
+// ---- Fast PCG32 RNG ----
+uint pcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint rng) {
+    rng = pcgHash(rng);
+    return float(rng & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec2 r2Seq(uint n) {
+    // Plastic constant quasi-random 2D sequence for ultra-low-discrepancy AA
+    const vec2 a = vec2(0.7548776662466927, 0.5698402909980532);
+    return fract(a * float(n + 1u));
+}
+
+vec3 srgbToLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 unpackRgb565(uint c) {
+    float r = float((c >> 11u) & 0x1Fu) / 31.0;
+    float g = float((c >> 5u) & 0x3Fu) / 63.0;
+    float b = float(c & 0x1Fu) / 31.0;
+    return vec3(r, g, b);
+}
+
+vec3 resolveTint(uint tintMode, uint dir, uint fixedTint565) {
+    if (tintMode == 1u) return vec3(0.486, 0.741, 0.420);
+    if (tintMode == 2u) return vec3(0.388, 0.659, 0.255);
+    if (tintMode == 3u) return vec3(0.247, 0.463, 0.894);
+    if (tintMode == 4u) return (dir == 2u) ? vec3(0.486, 0.741, 0.420) : vec3(1.0);
+    if (tintMode == 5u) return unpackRgb565(fixedTint565);
+    return vec3(1.0);
+}
+
+vec3 resolveEmissiveColor(uint emissiveTint, vec3 linearAlbedo) {
+    if (emissiveTint == 1u) return mix(linearAlbedo, vec3(1.0, 0.62, 0.24), 0.55); // warm torch/lantern
+    if (emissiveTint == 2u) return mix(linearAlbedo, vec3(0.45, 0.92, 1.0), 0.45); // sea lantern / soul
+    if (emissiveTint == 3u) return mix(linearAlbedo, vec3(1.0, 0.14, 0.04), 0.60); // redstone crimson
+    if (emissiveTint == 4u) return mix(linearAlbedo, vec3(0.72, 0.30, 1.0), 0.50); // purple amethyst/portal
+    if (emissiveTint == 5u) return mix(linearAlbedo, vec3(1.0, 0.36, 0.05), 0.50); // lava/fire
+    return max(linearAlbedo, vec3(0.35));
+}
+
+// ---- Sparse 2-Level Paletted Grid Access ----
+uint getBlockFaceTex(uint stateId, uint dir) {
+    uint word = blocks[stateId].faceTex[dir >> 1u];
+    return (word >> ((dir & 1u) * 16u)) & 0xFFFu;
+}
+
+int getSectionEntry(ivec3 sec) {
+    uint idx = uint(sec.x) + uint(sec.z) * pc.dimSecX + uint(sec.y) * pc.dimSecX * pc.dimSecZ;
+    return sectionGrid[idx];
+}
+
+uint getBrickVoxel(uint brickIdx, ivec3 lpos) {
+    uint vIdx = uint(lpos.x) + uint(lpos.z) * 16u + uint(lpos.y) * 256u;
+    uvec4 meta = brickMeta[brickIdx];
+    uint base = meta.z;
+    uint packInfo = meta.w;
+    uint bpeLog2 = packInfo & 7u;
+    if (bpeLog2 == 4u) {
+        uint word = brickVoxels[base + (vIdx >> 1u)];
+        return (word >> ((vIdx & 1u) * 16u)) & 0xFFFFu;
+    }
+    uint palWords = packInfo >> 3u;
+    uint perWordLog2 = 5u - bpeLog2;
+    uint wordIdx = vIdx >> perWordLog2;
+    uint lane = vIdx & ((1u << perWordLog2) - 1u);
+    uint bitMask = (1u << (1u << bpeLog2)) - 1u;
+    uint palIdx = (brickVoxels[base + palWords + wordIdx] >> (lane << bpeLog2)) & bitMask;
+    uint pw = brickVoxels[base + (palIdx >> 1u)];
+    return (pw >> ((palIdx & 1u) * 16u)) & 0xFFFFu;
+}
+
+bool subBrickOccupied(uvec2 mask, ivec3 sub) {
+    uint bit = uint(sub.x) + uint(sub.z) * 4u + uint(sub.y) * 16u;
+    if (bit < 32u) return ((mask.x >> bit) & 1u) != 0u;
+    return ((mask.y >> (bit - 32u)) & 1u) != 0u;
+}
+
+uint sampleWorldVoxelState(ivec3 gv) {
+    if (gv.x < 0 || gv.y < 0 || gv.z < 0) return 0u;
+    ivec3 sec = gv >> 4;
+    if (sec.x >= int(pc.dimSecX) || sec.y >= int(pc.dimSecY) || sec.z >= int(pc.dimSecZ)) return 0u;
+    int entry = getSectionEntry(sec);
+    if (entry == 0) return 0u;
+    if (entry < 0) return uint(-(entry + 1));
+    return getBrickVoxel(uint(entry - 1), gv & 15);
+}
+
+vec2 computeFaceUv(uint dir, vec3 pLocal) {
+    if (dir == 0u) return vec2(1.0 - pLocal.z, 1.0 - pLocal.y);
+    if (dir == 1u) return vec2(pLocal.z,       1.0 - pLocal.y);
+    if (dir == 2u) return vec2(pLocal.x,       pLocal.z);
+    if (dir == 3u) return vec2(pLocal.x,       1.0 - pLocal.z);
+    if (dir == 4u) return vec2(pLocal.x,       1.0 - pLocal.y);
+    return vec2(1.0 - pLocal.x, 1.0 - pLocal.y);
+}
+
+// ---- Physical Atmospheric Sky & Sun ----
+void getSunRadiance(out vec3 sunDirOut, out vec3 sunCol) {
+    sunDirOut = normalize(ubo.sunDir.xyz);
+    float elev = sunDirOut.y;
+    if (elev > -0.05) {
+        // Golden hour to crisp daylight sun
+        float dayT = smoothstep(-0.04, 0.32, elev);
+        vec3 warmSun = vec3(13.0, 5.2, 1.6);
+        vec3 noonSun = vec3(11.5, 10.6, 9.2);
+        sunCol = mix(warmSun, noonSun, dayT) * smoothstep(-0.05, 0.04, elev);
+    } else {
+        // Night moonlight from opposite hemisphere
+        sunDirOut = -sunDirOut;
+        float nightVis = smoothstep(0.0, 0.15, sunDirOut.y);
+        sunCol = vec3(0.32, 0.42, 0.72) * nightVis;
+    }
+}
+
+vec3 evalSky(vec3 rd, bool includeSunDisk) {
+    vec3 rawSun = normalize(ubo.sunDir.xyz);
+    float elev = rawSun.y;
+    float dayFac = smoothstep(-0.10, 0.25, elev);
+    float goldenFac = smoothstep(-0.12, 0.06, elev) * (1.0 - smoothstep(0.08, 0.34, elev));
+
+    // Linear sky palette
+    vec3 nightZenith  = vec3(0.008, 0.014, 0.036);
+    vec3 nightHorizon = vec3(0.020, 0.032, 0.068);
+    vec3 dayZenith    = vec3(0.14, 0.34, 0.82);
+    vec3 dayHorizon   = vec3(0.56, 0.72, 0.94);
+    vec3 goldHorizon  = vec3(1.15, 0.44, 0.16);
+    vec3 goldZenith   = vec3(0.12, 0.20, 0.48);
+
+    vec3 zenith  = mix(nightZenith,  mix(dayZenith,  goldZenith,  goldenFac), dayFac);
+    vec3 horizon = mix(nightHorizon, mix(dayHorizon, goldHorizon, goldenFac), dayFac);
+
+    float up = clamp(rd.y, 0.0, 1.0);
+    vec3 sky = mix(horizon, zenith, pow(up, 0.55));
+    if (rd.y < 0.0) {
+        // Subtle ground bounce reflection below horizon
+        vec3 ground = horizon * mix(0.22, 0.38, dayFac);
+        sky = mix(horizon, ground, smoothstep(0.0, 0.35, -rd.y));
+    }
+
+    // Forward Mie atmospheric scattering around sun
+    float sunCos = max(dot(rd, rawSun), 0.0);
+    float mie = pow(sunCos, 8.0) * 0.35 + pow(sunCos, 64.0) * 1.4;
+    vec3 mieCol = mix(vec3(1.0, 0.48, 0.16), vec3(1.0, 0.94, 0.82), smoothstep(-0.02, 0.30, elev));
+    sky += mieCol * mie * smoothstep(-0.12, 0.05, elev);
+
+    if (includeSunDisk) {
+        float sunCosAng = cos(max(ubo.lodParams.w, 0.015));
+        if (dot(rd, rawSun) > sunCosAng && elev > -0.05) {
+            vec3 sDir, sCol;
+            getSunRadiance(sDir, sCol);
+            sky += sCol * 4.0;
+        }
+        // Subtle moon disk at night
+        vec3 moonDir = -rawSun;
+        if (dot(rd, moonDir) > 0.9992 && moonDir.y > 0.0 && elev < -0.04) {
+            sky += vec3(1.6, 1.75, 2.2) * smoothstep(-0.04, -0.14, elev);
+        }
+    }
+    return sky;
+}
+
+// ---- Exact Ray-Voxel Intersection (Opaque + Cutout + Cross + Water + Exact 3D BakedQuad) ----
+struct SurfaceHit {
+    bool hit;
+    float t;
+    vec3 pos;       // grid-space hit position
+    vec3 normal;    // outward shading normal (unit)
+    vec3 geomNorm;  // geometric face normal (unit)
+    vec3 albedo;    // linear RGB
+    float alpha;
+    uint stateId;
+    uint pbrMat;
+    uint layer;
+    bool isGlassOrTrans;
+};
+
+bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
+                    float tVox, uint entryDir, float tEnd, float mipLod,
+                    inout SurfaceHit outHit) {
+    uint meta = blocks[stateId].meta;
+    uint layer = meta & 0xFu;
+    if (layer == 0u) return false;
+    bool cullSame = ((meta >> 5u) & 1u) != 0u;
+    uint pbrMat = blocks[stateId].pbrMat;
+    uint matClass = (pbrMat >> 24u) & 0xFu;
+
+    uint quadCount = blocks[stateId].bakedQuadCount;
+    if (quadCount > 0u) {
+        uint quadOffset = blocks[stateId].bakedQuadOffset;
+        vec3 roL = ro - vec3(gv);
+        float bestT = 1e30;
+        bool gotHit = false;
+        vec3 bestNorm = vec3(0.0, 1.0, 0.0);
+        vec3 bestAlbedo = vec3(1.0);
+        float bestAlpha = 1.0;
+        bool bestTrans = false;
+
+        for (uint qi = 0u; qi < quadCount; ++qi) {
+            BakedQuadGpu q = bakedQuads[quadOffset + qi];
+            uint qMeta = q.meta;
+            uint cullFace = qMeta & 7u;
+            if (cullFace < 6u) {
+                uint nbSid = sampleWorldVoxelState(gv + kNormals[cullFace]);
+                if (nbSid != 0u && ((((blocks[nbSid].meta >> 4u) & 1u) != 0u) || (cullSame && nbSid == stateId))) {
+                    continue;
+                }
+            }
+            vec3 p0 = vec3(q.pos[0], q.pos[1], q.pos[2]);
+            vec3 p1 = vec3(q.pos[3], q.pos[4], q.pos[5]);
+            vec3 p3 = vec3(q.pos[9], q.pos[10], q.pos[11]);
+            vec3 e1 = p1 - p0;
+            vec3 e2 = p3 - p0;
+            vec3 nRaw = cross(e1, e2);
+            float n2 = dot(nRaw, nRaw);
+            if (n2 < 1e-10) continue;
+            float denom = dot(rd, nRaw);
+            if (denom >= -1e-7) continue;
+            float tHit = dot(p0 - roL, nRaw) / denom;
+            if (tHit < 1e-4 || tHit >= bestT) continue;
+
+            vec3 pHit = roL + rd * tHit;
+            vec3 h = pHit - p0;
+            float invN2 = 1.0 / n2;
+            float a = dot(cross(h, e2), nRaw) * invN2;
+            float b = dot(cross(e1, h), nRaw) * invN2;
+            if (a < -1e-4 || a > 1.0001 || b < -1e-4 || b > 1.0001) continue;
+            a = clamp(a, 0.0, 1.0);
+            b = clamp(b, 0.0, 1.0);
+
+            vec2 uv0 = vec2(q.uv[0], q.uv[1]);
+            vec2 uv1 = vec2(q.uv[2], q.uv[3]);
+            vec2 uv2 = vec2(q.uv[4], q.uv[5]);
+            vec2 uv3 = vec2(q.uv[6], q.uv[7]);
+            vec2 uv = mix(mix(uv0, uv1, a), mix(uv3, uv2, a), b);
+
+            vec4 tex = textureLod(uBlockTex, vec3(uv, float(q.texLayer)), mipLod);
+            uint rPass = (qMeta >> 6u) & 3u;
+            if (rPass == 1u && tex.a < 0.5) continue;
+            if (rPass == 2u && tex.a < 0.02) continue;
+
+            uint shadeDir = (qMeta >> 3u) & 7u;
+            uint tMode = (qMeta >> 8u) & 7u;
+            uint fixTint = qMeta >> 16u;
+            vec3 tint = resolveTint(tMode, min(shadeDir, 5u), fixTint);
+
+            bestT = tHit;
+            gotHit = true;
+            bestNorm = normalize(nRaw);
+            bestAlbedo = srgbToLinear(tex.rgb * tint);
+            bestAlpha = tex.a;
+            bestTrans = (rPass == 2u && tex.a < 0.98) || (matClass == 1u);
+        }
+        if (!gotHit) return false;
+        outHit.hit = true;
+        outHit.t = bestT;
+        outHit.pos = ro + rd * bestT;
+        outHit.geomNorm = bestNorm;
+        outHit.normal = bestNorm;
+        outHit.albedo = bestAlbedo;
+        outHit.alpha = bestAlpha;
+        outHit.stateId = stateId;
+        outHit.pbrMat = pbrMat;
+        outHit.layer = layer;
+        outHit.isGlassOrTrans = bestTrans;
+        return true;
+    }
+
+    if (layer == 3u) {
+        // Cross plant (two diagonal quads)
+        uint texLayer = getBlockFaceTex(stateId, 0u);
+        uint tintMode = (meta >> 6u) & 7u;
+        vec3 tint = resolveTint(tintMode, 2u, 0xFFFFu);
+        vec3 roL = ro - vec3(gv);
+        float invSpan = 1.0 / (kCrossMax - kCrossMin);
+        float bestT = tEnd;
+        bool found = false;
+        vec3 bestCol = vec3(1.0);
+        vec3 bestN = vec3(0.0, 1.0, 0.0);
+
+        float denA = rd.x - rd.z;
+        if (abs(denA) > 1e-6) {
+            float t = (roL.z - roL.x) / denA;
+            if (t >= max(tVox, 1e-4) && t < bestT) {
+                vec3 p = roL + rd * t;
+                if (p.x >= kCrossMin && p.x <= kCrossMax && p.y >= 0.0 && p.y <= 1.0 &&
+                    p.z >= kCrossMin && p.z <= kCrossMax) {
+                    vec2 uv = vec2((p.x - kCrossMin) * invSpan, 1.0 - p.y);
+                    vec4 tex = textureLod(uBlockTex, vec3(uv, float(texLayer)), mipLod);
+                    if (tex.a >= 0.5) {
+                        bestT = t;
+                        found = true;
+                        bestCol = srgbToLinear(tex.rgb * tint);
+                        bestN = normalize(vec3(1.0, 0.0, -1.0));
+                        if (dot(bestN, rd) > 0.0) bestN = -bestN;
+                    }
+                }
+            }
+        }
+        float denB = rd.x + rd.z;
+        if (abs(denB) > 1e-6) {
+            float t = (1.0 - roL.x - roL.z) / denB;
+            if (t >= max(tVox, 1e-4) && t < bestT) {
+                vec3 p = roL + rd * t;
+                if (p.x >= kCrossMin && p.x <= kCrossMax && p.y >= 0.0 && p.y <= 1.0 &&
+                    p.z >= kCrossMin && p.z <= kCrossMax) {
+                    vec2 uv = vec2((p.x - kCrossMin) * invSpan, 1.0 - p.y);
+                    vec4 tex = textureLod(uBlockTex, vec3(uv, float(texLayer)), mipLod);
+                    if (tex.a >= 0.5) {
+                        bestT = t;
+                        found = true;
+                        bestCol = srgbToLinear(tex.rgb * tint);
+                        bestN = normalize(vec3(1.0, 0.0, 1.0));
+                        if (dot(bestN, rd) > 0.0) bestN = -bestN;
+                    }
+                }
+            }
+        }
+        if (!found) return false;
+        outHit.hit = true;
+        outHit.t = bestT;
+        outHit.pos = ro + rd * bestT;
+        outHit.geomNorm = bestN;
+        outHit.normal = bestN;
+        outHit.albedo = bestCol;
+        outHit.alpha = 1.0;
+        outHit.stateId = stateId;
+        outHit.pbrMat = pbrMat;
+        outHit.layer = layer;
+        outHit.isGlassOrTrans = false;
+        return true;
+    }
+
+    if (layer == 4u || layer == 5u) {
+        // Water or Translucent Cube (ice)
+        uint nbSid = sampleWorldVoxelState(gv + kNormals[entryDir]);
+        if (cullSame && nbSid == stateId) return false;
+        if (layer == 4u && nbSid != 0u && (blocks[nbSid].meta & 0xFu) == 4u) return false;
+
+        float tHit = tVox;
+        uint hDir = entryDir;
+        if (layer == 4u) {
+            uint aboveSid = sampleWorldVoxelState(gv + ivec3(0, 1, 0));
+            if ((blocks[aboveSid].meta & 0xFu) != 4u) {
+                vec3 roL = ro - vec3(gv);
+                vec3 t0 = (vec3(0.0) - roL) * invRd;
+                vec3 t1 = (vec3(1.0, 0.875, 1.0) - roL) * invRd;
+                vec3 tSm = min(t0, t1);
+                vec3 tLg = max(t0, t1);
+                float tNear = max(tSm.x, max(tSm.y, tSm.z));
+                float tFar = min(tLg.x, min(tLg.y, tLg.z));
+                if (tFar <= max(tNear, 1e-4)) return false;
+                tHit = max(tNear, 1e-4);
+                if (tNear > 0.0) {
+                    if (tNear == tSm.x)      hDir = (invRd.x >= 0.0) ? 1u : 0u;
+                    else if (tNear == tSm.y) hDir = (invRd.y >= 0.0) ? 3u : 2u;
+                    else                     hDir = (invRd.z >= 0.0) ? 5u : 4u;
+                }
+            }
+        }
+        vec3 hitWorld = ro + rd * tHit;
+        vec3 pHit = fract(hitWorld);
+        vec2 uv = computeFaceUv(hDir, pHit);
+        uint texLayer = getBlockFaceTex(stateId, hDir);
+        vec4 tex = textureLod(uBlockTex, vec3(uv, float(texLayer)), mipLod);
+        uint tintMode = (meta >> 6u) & 7u;
+        vec3 tint = resolveTint(tintMode, hDir, 0xFFFFu);
+
+        vec3 gNorm = vec3(kNormals[hDir]);
+        vec3 sNorm = gNorm;
+        if (layer == 4u && hDir == 2u) {
+            // Subtle procedural water wave ripple for gorgeous sky & sun reflections!
+            vec2 wp = hitWorld.xz;
+            float w1 = sin(wp.x * 3.7 + wp.y * 2.1) * 0.018 + cos(wp.x * 6.3 - wp.y * 5.4) * 0.010;
+            float w2 = cos(wp.x * 2.9 - wp.y * 4.3) * 0.018 + sin(wp.x * 5.1 + wp.y * 7.2) * 0.010;
+            sNorm = normalize(vec3(w1, 1.0, w2));
+        }
+        outHit.hit = true;
+        outHit.t = tHit;
+        outHit.pos = hitWorld;
+        outHit.geomNorm = gNorm;
+        outHit.normal = sNorm;
+        outHit.albedo = srgbToLinear(tex.rgb * tint);
+        outHit.alpha = tex.a;
+        outHit.stateId = stateId;
+        outHit.pbrMat = pbrMat;
+        outHit.layer = layer;
+        outHit.isGlassOrTrans = true;
+        return true;
+    }
+
+    // RL_Opaque or RL_CutoutCube
+    if (layer == 2u && cullSame && sampleWorldVoxelState(gv + kNormals[entryDir]) == stateId) {
+        return false;
+    }
+    vec3 hitWorld = ro + rd * tVox;
+    vec3 pHit = fract(hitWorld);
+    vec2 uv = computeFaceUv(entryDir, pHit);
+    uint texLayer = getBlockFaceTex(stateId, entryDir);
+    vec4 tex = textureLod(uBlockTex, vec3(uv, float(texLayer)), mipLod);
+    if (layer == 2u && tex.a < 0.5) return false;
+
+    uint tintMode = (meta >> 6u) & 7u;
+    vec3 tint = resolveTint(tintMode, entryDir, 0xFFFFu);
+    vec3 rgb;
+    if (tintMode == 4u && entryDir != 2u && entryDir != 3u) {
+        uint ovTex = (meta >> 9u) & 0xFFFu;
+        if (ovTex == 0u) ovTex = texLayer + 1u;
+        vec4 ov = textureLod(uBlockTex, vec3(uv, float(ovTex)), mipLod);
+        rgb = mix(tex.rgb, ov.rgb * vec3(0.486, 0.741, 0.420), ov.a);
+    } else {
+        rgb = tex.rgb * tint;
+    }
+
+    outHit.hit = true;
+    outHit.t = tVox;
+    outHit.pos = hitWorld;
+    outHit.geomNorm = vec3(kNormals[entryDir]);
+    outHit.normal = outHit.geomNorm;
+    outHit.albedo = srgbToLinear(rgb);
+    outHit.alpha = tex.a;
+    outHit.stateId = stateId;
+    outHit.pbrMat = pbrMat;
+    outHit.layer = layer;
+    outHit.isGlassOrTrans = false;
+    return true;
+}
+
+// ---- 2-Level Sparse DDA Traversal ----
+bool marchSubBrick(vec3 ro, vec3 rd, vec3 invRd, ivec3 stepSign, ivec3 posStep, vec3 tDeltaVox,
+                   ivec3 sec, ivec3 sub, bool isUniform, uint uniformSid, uint brickIdx,
+                   float tSubStart, float tSubEnd, uint subEntryDir, float mipLod,
+                   inout SurfaceHit outHit) {
+    ivec3 minV = sub * 4;
+    ivec3 maxV = minV + 4;
+    vec3 pLocal = (ro + rd * (tSubStart + 1e-4)) - vec3(sec * 16);
+    ivec3 vox = clamp(ivec3(floor(pLocal)), minV, maxV - 1);
+    vec3 tMaxVox = (vec3(sec * 16 + vox + posStep) - ro) * invRd;
+    float tCur = tSubStart;
+    uint dir = subEntryDir;
+
+    for (int i = 0; i < 12; ++i) {
+        float tNext = min(min(tMaxVox.x, min(tMaxVox.y, tMaxVox.z)), tSubEnd);
+        uint sid = isUniform ? uniformSid : getBrickVoxel(brickIdx, vox);
+        if (sid != 0u) {
+            if (intersectVoxel(ro, rd, invRd, sec * 16 + vox, sid, tCur, dir, tNext, mipLod, outHit)) {
+                return true;
+            }
+        }
+        if (tMaxVox.x <= tMaxVox.y && tMaxVox.x <= tMaxVox.z) {
+            tCur = tMaxVox.x; tMaxVox.x += tDeltaVox.x; vox.x += stepSign.x;
+            dir = (stepSign.x > 0) ? 1u : 0u;
+        } else if (tMaxVox.y <= tMaxVox.z) {
+            tCur = tMaxVox.y; tMaxVox.y += tDeltaVox.y; vox.y += stepSign.y;
+            dir = (stepSign.y > 0) ? 3u : 2u;
+        } else {
+            tCur = tMaxVox.z; tMaxVox.z += tDeltaVox.z; vox.z += stepSign.z;
+            dir = (stepSign.z > 0) ? 5u : 4u;
+        }
+        if (vox.x < minV.x || vox.x >= maxV.x ||
+            vox.y < minV.y || vox.y >= maxV.y ||
+            vox.z < minV.z || vox.z >= maxV.z || tCur > tSubEnd) {
+            break;
+        }
+    }
+    return false;
+}
+
+bool traceRay(vec3 ro, vec3 rd, float maxDist, float mipLod, uint maxSecSteps, out SurfaceHit hit) {
+    hit.hit = false;
+    vec3 gridMin = vec3(0.0);
+    vec3 gridMax = vec3(pc.dimSecX * 16u, pc.dimSecY * 16u, pc.dimSecZ * 16u);
+    if ((pc.flags & 2u) != 0u) {
+        float sMin = ubo.sliceBounds.x - float(pc.minSecY * 16);
+        float sMax = ubo.sliceBounds.y + 1.0 - float(pc.minSecY * 16);
+        gridMin.y = max(gridMin.y, sMin);
+        gridMax.y = min(gridMax.y, sMax);
+        if (gridMax.y <= gridMin.y) return false;
+    }
+
+    vec3 invRd = 1.0 / mix(rd, vec3(1e-8), lessThan(abs(rd), vec3(1e-8)));
+    vec3 t0 = (gridMin - ro) * invRd;
+    vec3 t1 = (gridMax - ro) * invRd;
+    vec3 tSm = min(t0, t1);
+    vec3 tLg = max(t0, t1);
+    float tEnter = max(max(tSm.x, max(tSm.y, tSm.z)), 0.0);
+    float tExit  = min(min(tLg.x, min(tLg.y, tLg.z)), maxDist);
+    if (tExit <= tEnter) return false;
+
+    uint entryDir = 2u;
+    if (tEnter > 0.0) {
+        if (tEnter == tSm.x)      entryDir = (rd.x >= 0.0) ? 1u : 0u;
+        else if (tEnter == tSm.y) entryDir = (rd.y >= 0.0) ? 3u : 2u;
+        else                      entryDir = (rd.z >= 0.0) ? 5u : 4u;
+    } else {
+        vec3 ar = abs(rd);
+        if (ar.x >= ar.y && ar.x >= ar.z) entryDir = (rd.x >= 0.0) ? 1u : 0u;
+        else if (ar.y >= ar.z)            entryDir = (rd.y >= 0.0) ? 3u : 2u;
+        else                              entryDir = (rd.z >= 0.0) ? 5u : 4u;
+    }
+
+    ivec3 stepSign = ivec3(rd.x >= 0.0 ? 1 : -1, rd.y >= 0.0 ? 1 : -1, rd.z >= 0.0 ? 1 : -1);
+    ivec3 posStep  = ivec3(rd.x >= 0.0 ? 1 : 0,  rd.y >= 0.0 ? 1 : 0,  rd.z >= 0.0 ? 1 : 0);
+    vec3 tDeltaSec = abs(16.0 * invRd);
+    vec3 tDeltaSub = abs(4.0 * invRd);
+    vec3 tDeltaVox = abs(invRd);
+
+    vec3 pStart = ro + rd * (tEnter + 1e-4);
+    ivec3 sec = clamp(ivec3(floor(pStart * (1.0 / 16.0))), ivec3(0),
+                      ivec3(int(pc.dimSecX) - 1, int(pc.dimSecY) - 1, int(pc.dimSecZ) - 1));
+    vec3 tMaxSec = (vec3((sec + posStep) * 16) - ro) * invRd;
+    float tSecCur = tEnter;
+    uint secDir = entryDir;
+
+    for (uint sStep = 0u; sStep < maxSecSteps; ++sStep) {
+        float tSecNext = min(min(tMaxSec.x, min(tMaxSec.y, tMaxSec.z)), tExit);
+        int entry = getSectionEntry(sec);
+        if (entry != 0) {
+            bool isUniform = (entry < 0);
+            uint uniformSid = isUniform ? uint(-(entry + 1)) : 0u;
+            uint brickIdx = isUniform ? 0u : uint(entry - 1);
+            uvec2 mask = isUniform ? uvec2(0xFFFFFFFFu) : brickMeta[brickIdx].xy;
+
+            vec3 pInSec = (ro + rd * (tSecCur + 1e-4)) - vec3(sec * 16);
+            ivec3 sub = clamp(ivec3(floor(pInSec * 0.25)), ivec3(0), ivec3(3));
+            vec3 tMaxSub = (vec3(sec * 16 + (sub + posStep) * 4) - ro) * invRd;
+            float tSubCur = tSecCur;
+            uint subDir = secDir;
+
+            for (int bStep = 0; bStep < 12; ++bStep) {
+                float tSubNext = min(min(tMaxSub.x, min(tMaxSub.y, tMaxSub.z)), tSecNext);
+                if (isUniform || subBrickOccupied(mask, sub)) {
+                    if (marchSubBrick(ro, rd, invRd, stepSign, posStep, tDeltaVox,
+                                      sec, sub, isUniform, uniformSid, brickIdx,
+                                      tSubCur, tSubNext, subDir, mipLod, hit)) {
+                        return true;
+                    }
+                }
+                if (tMaxSub.x <= tMaxSub.y && tMaxSub.x <= tMaxSub.z) {
+                    tSubCur = tMaxSub.x; tMaxSub.x += tDeltaSub.x; sub.x += stepSign.x;
+                    subDir = (stepSign.x > 0) ? 1u : 0u;
+                } else if (tMaxSub.y <= tMaxSub.z) {
+                    tSubCur = tMaxSub.y; tMaxSub.y += tDeltaSub.y; sub.y += stepSign.y;
+                    subDir = (stepSign.y > 0) ? 3u : 2u;
+                } else {
+                    tSubCur = tMaxSub.z; tMaxSub.z += tDeltaSub.z; sub.z += stepSign.z;
+                    subDir = (stepSign.z > 0) ? 5u : 4u;
+                }
+                if (sub.x < 0 || sub.x > 3 || sub.y < 0 || sub.y > 3 || sub.z < 0 || sub.z > 3 || tSubCur > tSecNext) {
+                    break;
+                }
+            }
+        }
+        if (tMaxSec.x <= tMaxSec.y && tMaxSec.x <= tMaxSec.z) {
+            tSecCur = tMaxSec.x; tMaxSec.x += tDeltaSec.x; sec.x += stepSign.x;
+            secDir = (stepSign.x > 0) ? 1u : 0u;
+        } else if (tMaxSec.y <= tMaxSec.z) {
+            tSecCur = tMaxSec.y; tMaxSec.y += tDeltaSec.y; sec.y += stepSign.y;
+            secDir = (stepSign.y > 0) ? 3u : 2u;
+        } else {
+            tSecCur = tMaxSec.z; tMaxSec.z += tDeltaSec.z; sec.z += stepSign.z;
+            secDir = (stepSign.z > 0) ? 5u : 4u;
+        }
+        if (sec.x < 0 || sec.x >= int(pc.dimSecX) ||
+            sec.y < 0 || sec.y >= int(pc.dimSecY) ||
+            sec.z < 0 || sec.z >= int(pc.dimSecZ) || tSecCur > tExit) {
+            break;
+        }
+    }
+    return false;
+}
+
+// Colored shadow transmittance ray (casts real colored shadows through stained glass & water!)
+vec3 traceShadowTransmittance(vec3 ro, vec3 rd, float maxDist) {
+    vec3 trans = vec3(1.0);
+    vec3 curRo = ro;
+    float remDist = maxDist;
+    for (int step = 0; step < 6; ++step) {
+        SurfaceHit sh;
+        if (!traceRay(curRo, rd, remDist, 1.0, 256u, sh)) {
+            return trans;
+        }
+        if (sh.isGlassOrTrans) {
+            if (sh.layer == 4u) {
+                trans *= vec3(0.62, 0.82, 0.94);
+            } else {
+                trans *= mix(vec3(1.0), max(sh.albedo, vec3(0.08)), clamp(sh.alpha * 0.82, 0.14, 0.85));
+            }
+            if (max(trans.r, max(trans.g, trans.b)) < 0.02) return vec3(0.0);
+            curRo = sh.pos + rd * 0.006;
+            remDist -= sh.t;
+            if (remDist <= 0.01) return trans;
+            continue;
+        }
+        // Foliage subtle backlit transmission
+        uint matClass = (sh.pbrMat >> 24u) & 0xFu;
+        if (matClass == 3u && step < 2) {
+            trans *= sh.albedo * 0.14;
+            if (max(trans.r, max(trans.g, trans.b)) < 0.01) return vec3(0.0);
+            curRo = sh.pos + rd * 0.015;
+            remDist -= sh.t;
+            continue;
+        }
+        return vec3(0.0);
+    }
+    return vec3(0.0);
+}
+
+// ---- Orthonormal Basis & PBR BSDF Sampling ----
+void buildONB(vec3 n, out vec3 t, out vec3 b) {
+    float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float bb = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * bb, -s * n.x);
+    b = vec3(bb, s + n.y * n.y * a, -n.y);
+}
+
+vec3 sampleCosineHemisphere(vec3 n, inout uint rng) {
+    float r1 = rand01(rng);
+    float r2 = rand01(rng);
+    float phi = 2.0 * kPi * r1;
+    float cosTheta = sqrt(max(0.0, 1.0 - r2));
+    float sinTheta = sqrt(max(0.0, r2));
+    vec3 t, b;
+    buildONB(n, t, b);
+    return normalize(t * (cos(phi) * sinTheta) + b * (sin(phi) * sinTheta) + n * cosTheta);
+}
+
+vec3 sampleCone(vec3 dir, float coneSin, inout uint rng) {
+    float r1 = rand01(rng);
+    float r2 = rand01(rng);
+    float phi = 2.0 * kPi * r1;
+    float r = coneSin * sqrt(r2);
+    vec3 t, b;
+    buildONB(dir, t, b);
+    return normalize(dir + t * (r * cos(phi)) + b * (r * sin(phi)));
+}
+
+vec3 sampleGGXHalfVector(vec3 n, float alpha, inout uint rng) {
+    float r1 = rand01(rng);
+    float r2 = rand01(rng);
+    float a2 = alpha * alpha;
+    float phi = 2.0 * kPi * r1;
+    float cosTheta = sqrt(max(0.0, (1.0 - r2) / max(1e-6, 1.0 + (a2 - 1.0) * r2)));
+    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    vec3 t, b;
+    buildONB(n, t, b);
+    return normalize(t * (cos(phi) * sinTheta) + b * (sin(phi) * sinTheta) + n * cosTheta);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    float x = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float x2 = x * x;
+    return F0 + (vec3(1.0) - F0) * (x2 * x2 * x);
+}
+
+float ggxD(float NdotH, float alpha) {
+    float a2 = alpha * alpha;
+    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / max(1e-6, kPi * d * d);
+}
+
+float smithG1(float NdotV, float alpha) {
+    float a2 = alpha * alpha;
+    float denom = NdotV + sqrt(a2 + (1.0 - a2) * NdotV * NdotV);
+    return (2.0 * NdotV) / max(1e-6, denom);
+}
+
+void buildCameraRay(vec2 px, out vec3 ro, out vec3 rd) {
+    vec2 ndc = (px / vec2(float(pc.width), float(pc.height))) * 2.0 - 1.0;
+    vec3 camGrid = vec3(ubo.camSec.xyz - ivec3(pc.minSecX, pc.minSecY, pc.minSecZ)) * 16.0 + ubo.camFract.xyz;
+    if ((pc.flags & 1u) != 0u) {
+        vec3 fwd   = ubo.frustumPlanes[0].xyz;
+        vec3 right = ubo.frustumPlanes[1].xyz;
+        vec3 up    = ubo.frustumPlanes[2].xyz;
+        float halfH = ubo.lodParams.x;
+        float halfW = halfH * ubo.lodParams.y;
+        ro = camGrid + right * (ndc.x * halfW) + up * (-ndc.y * halfH);
+        rd = normalize(fwd);
+    } else {
+        vec4 farH = ubo.invViewProj * vec4(ndc, 0.0, 1.0);
+        ro = camGrid;
+        rd = normalize(farH.xyz / farH.w);
+    }
+}
+
+void main() {
+    uvec2 lid = gl_GlobalInvocationID.xy;
+    if (lid.x >= pc.width || lid.y >= pc.bandRows) return;
+    uint gy = pc.yOffset + lid.y;
+    if (gy >= pc.height) return;
+    uint bufIdx = lid.y * pc.width + lid.x;
+
+    vec3 sunDir, sunCol;
+    getSunRadiance(sunDir, sunCol);
+    float sunConeSin = sin(max(ubo.lodParams.w, 0.018));
+
+    vec3 sumDiffIrrad = (pc.sampleStart == 0u) ? vec3(0.0) : accumDiffIrrad[bufIdx].rgb;
+    vec3 sumSpecEmiss = (pc.sampleStart == 0u) ? vec3(0.0) : accumSpecEmiss[bufIdx].rgb;
+    vec4 gAlb = (pc.sampleStart == 0u) ? vec4(0.0) : gbufAlbedo[bufIdx];
+    vec4 gND  = (pc.sampleStart == 0u) ? vec4(0.0) : gbufNormDepth[bufIdx];
+
+    for (uint si = 0u; si < pc.sampleCount; ++si) {
+        uint sampleIdx = pc.sampleStart + si;
+        uint rng = pcgHash(lid.x * 1973u + gy * 9277u + sampleIdx * 26699u + 911u);
+
+        // Low-discrepancy R2 subpixel jitter + per-pixel Cranley-Patterson shift
+        vec2 cpShift = vec2(rand01(rng), rand01(rng));
+        vec2 jitter = fract(r2Seq(sampleIdx) + cpShift);
+        vec2 px = vec2(float(lid.x), float(gy)) + jitter;
+
+        vec3 ro, rd;
+        buildCameraRay(px, ro, rd);
+
+        vec3 throughput = vec3(1.0);
+        vec3 pathDiffIrrad = vec3(0.0);
+        vec3 pathSpecEmiss = vec3(0.0);
+        bool routeToDiffIrrad = false;
+        bool prevWasSpecular = true;
+        int transSteps = 0;
+
+        for (uint bounce = 0u; bounce <= pc.maxBounces; ) {
+            float maxD = (bounce == 0u) ? max(ubo.camFract.w, 4096.0) : 256.0;
+            uint maxSec = (bounce == 0u) ? 768u : 128u;
+            float lod = (bounce == 0u) ? 0.0 : 1.0;
+
+            SurfaceHit h;
+            if (!traceRay(ro, rd, maxD, lod, maxSec, h)) {
+                vec3 skyRad = evalSky(rd, prevWasSpecular);
+                if (bounce > 0u) {
+                    skyRad = min(skyRad, vec3(16.0));
+                }
+                if (routeToDiffIrrad) {
+                    pathDiffIrrad += throughput * skyRad;
+                } else {
+                    pathSpecEmiss += throughput * skyRad;
+                }
+                break;
+            }
+
+            // Unpack PBR material
+            float emission = (float(h.pbrMat & 0xFFu) / 255.0) * 14.0;
+            float roughness = mix(0.04, 1.0, float((h.pbrMat >> 8u) & 0xFFu) / 255.0);
+            float metallic  = float((h.pbrMat >> 16u) & 0xFFu) / 255.0;
+            uint matClass   = (h.pbrMat >> 24u) & 0xFu;
+            uint emissTint  = (h.pbrMat >> 28u) & 0xFu;
+
+            vec3 N = h.normal;
+            if (dot(N, rd) > 0.0) N = -N;
+            vec3 gN = h.geomNorm;
+            if (dot(gN, rd) > 0.0) gN = -gN;
+            vec3 V = -rd;
+            float NdotV = max(dot(N, V), 1e-4);
+
+            // Emissive contribution
+            if (emission > 0.001) {
+                vec3 eCol = resolveEmissiveColor(emissTint, h.albedo) * emission;
+                if (bounce > 0u) eCol = min(eCol, vec3(18.0));
+                if (routeToDiffIrrad) {
+                    pathDiffIrrad += throughput * eCol;
+                } else {
+                    pathSpecEmiss += throughput * eCol;
+                }
+            }
+
+            // Glass / Water dielectric reflection & colored transmission
+            if (h.isGlassOrTrans || matClass == 1u || matClass == 2u) {
+                if (bounce == 0u && transSteps == 0 && sampleIdx == 0u) {
+                    gND = vec4(0.0, 0.0, 0.0, -1.0); // mark specular/glass pixel: do not diffuse-blur
+                }
+                float f0 = (matClass == 2u) ? 0.025 : 0.045;
+                float F = f0 + (1.0 - f0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
+                // Specular highlight from sun on water/glass
+                if (sunCol.r + sunCol.g + sunCol.b > 0.001) {
+                    float NdotL = dot(N, sunDir);
+                    if (NdotL > 0.0) {
+                        vec3 H = normalize(V + sunDir);
+                        float NdotH = max(dot(N, H), 0.0);
+                        float alpha = max(roughness * roughness, 0.002);
+                        float D = ggxD(NdotH, alpha);
+                        float G = smithG1(NdotV, alpha) * smithG1(NdotL, alpha);
+                        vec3 specDir = vec3(F) * (D * G / max(4.0 * NdotV, 1e-4));
+                        vec3 sunVis = traceShadowTransmittance(h.pos + gN * 0.004, sunDir, 256.0);
+                        vec3 addS = min(throughput * specDir * sunCol * sunVis * 0.08, vec3(12.0));
+                        if (routeToDiffIrrad) pathDiffIrrad += addS;
+                        else pathSpecEmiss += addS;
+                    }
+                }
+                if (rand01(rng) < F || transSteps >= 6) {
+                    // Fresnel reflection
+                    vec3 refl = reflect(rd, N);
+                    if (dot(refl, gN) <= 0.0) refl = reflect(rd, gN);
+                    ro = h.pos + gN * 0.004;
+                    rd = normalize(refl);
+                    prevWasSpecular = true;
+                    ++bounce;
+                } else {
+                    // Colored transmission through glass or water
+                    if (matClass == 2u) {
+                        throughput *= vec3(0.76, 0.91, 0.98);
+                    } else {
+                        throughput *= mix(vec3(1.0), max(h.albedo, vec3(0.08)), clamp(h.alpha * 0.72, 0.14, 0.84));
+                    }
+                    ro = h.pos - gN * 0.005;
+                    // Keep rd straight through thin Minecraft glass / calm water
+                    prevWasSpecular = true;
+                    ++transSteps;
+                }
+                continue;
+            }
+
+            // Record primary G-buffer for demodulated edge-preserving denoiser on first non-glass hit
+            bool splitPrimaryDiffuse = false;
+            if (bounce == 0u && transSteps == 0) {
+                bool isMirrorOrEmissive = (metallic > 0.5) || (emission > 0.5);
+                if (!isMirrorOrEmissive) {
+                    gAlb.rgb += h.albedo;
+                    gAlb.a += 1.0;
+                    if (gND.w == 0.0) {
+                        gND = vec4(N, h.t);
+                    }
+                    splitPrimaryDiffuse = true;
+                } else if (gND.w == 0.0) {
+                    gND = vec4(0.0, 0.0, 0.0, -1.0);
+                }
+            }
+
+            // PBR dielectric / metallic Fresnel & lobe probabilities
+            vec3 F0 = mix(vec3(0.04), h.albedo, metallic);
+            vec3 F = fresnelSchlick(NdotV, F0);
+            float avgF = (F.r + F.g + F.b) * (1.0 / 3.0);
+            float specProb = clamp(mix(avgF * (1.0 - roughness * 0.65), 0.92, metallic), 0.02, 0.92);
+            vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
+            float alpha = max(roughness * roughness, 0.015);
+
+            // Next-Event Estimation (Direct Sun with soft shadow + colored glass transmission!)
+            if (sunCol.r + sunCol.g + sunCol.b > 0.001) {
+                vec3 sunSample = sampleCone(sunDir, sunConeSin, rng);
+                float NdotL = dot(N, sunSample);
+                if (NdotL > 0.001) {
+                    vec3 shadowT = traceShadowTransmittance(h.pos + gN * 0.004, sunSample, 320.0);
+                    if (shadowT.r + shadowT.g + shadowT.b > 0.001) {
+                        vec3 H = normalize(V + sunSample);
+                        float NdotH = max(dot(N, H), 0.0);
+                        float VdotH = max(dot(V, H), 0.0);
+                        vec3 Fh = fresnelSchlick(VdotH, F0);
+                        float D = ggxD(NdotH, alpha);
+                        float G = smithG1(NdotV, alpha) * smithG1(NdotL, alpha);
+                        vec3 specBrdf = Fh * (D * G / max(4.0 * NdotV * NdotL, 1e-4));
+                        vec3 directL = sunCol * shadowT * NdotL;
+                        if (bounce > 0u) directL = min(directL, vec3(14.0));
+
+                        if (splitPrimaryDiffuse) {
+                            // Demodulated diffuse irradiance (primary albedo multiplied after denoising!)
+                            pathDiffIrrad += kd * (1.0 / kPi) * directL;
+                            pathSpecEmiss += min(specBrdf * directL, vec3(10.0));
+                        } else if (routeToDiffIrrad) {
+                            pathDiffIrrad += throughput * (h.albedo * kd * (1.0 / kPi) + min(specBrdf, vec3(8.0))) * directL;
+                        } else {
+                            pathSpecEmiss += throughput * (h.albedo * kd * (1.0 / kPi) + min(specBrdf, vec3(8.0))) * directL;
+                        }
+                    }
+                } else if (matClass == 3u && dot(-N, sunSample) > 0.05) {
+                    // Foliage backlit subsurface transmission
+                    vec3 shadowT = traceShadowTransmittance(h.pos - gN * 0.012, sunSample, 192.0);
+                    vec3 sss = sunCol * shadowT * abs(dot(N, sunSample)) * 0.28 * (1.0 / kPi);
+                    if (splitPrimaryDiffuse) {
+                        pathDiffIrrad += sss;
+                    } else if (routeToDiffIrrad) {
+                        pathDiffIrrad += throughput * h.albedo * sss;
+                    } else {
+                        pathSpecEmiss += throughput * h.albedo * sss;
+                    }
+                }
+            }
+
+            if (bounce >= pc.maxBounces) break;
+
+            // Choose Specular GGX vs Diffuse Cosine-Weighted bounce
+            if (rand01(rng) < specProb) {
+                vec3 H = sampleGGXHalfVector(N, alpha, rng);
+                vec3 L = reflect(-V, H);
+                float NdotL = dot(N, L);
+                if (NdotL <= 0.001 || dot(gN, L) <= 0.001) break;
+                float NdotH = max(dot(N, H), 1e-4);
+                float VdotH = max(dot(V, H), 1e-4);
+                vec3 Fh = fresnelSchlick(VdotH, F0);
+                float G = smithG1(NdotV, alpha) * smithG1(NdotL, alpha);
+                vec3 specWeight = Fh * (G * VdotH / max(NdotV * NdotH * specProb, 1e-4));
+                throughput *= min(specWeight, vec3(4.0));
+                if (splitPrimaryDiffuse) {
+                    routeToDiffIrrad = false; // glossy reflection stays crisp in specEmiss!
+                }
+                ro = h.pos + gN * 0.004;
+                rd = normalize(L);
+                prevWasSpecular = (roughness < 0.25);
+            } else {
+                vec3 L = sampleCosineHemisphere(N, rng);
+                if (dot(gN, L) <= 0.001) L = sampleCosineHemisphere(gN, rng);
+                if (splitPrimaryDiffuse) {
+                    // Demodulate primary albedo so indirect GI denoises cleanly without blurring pixel art!
+                    throughput = kd / max(1.0 - specProb, 0.05);
+                    routeToDiffIrrad = true;
+                } else {
+                    throughput *= (h.albedo * kd) / max(1.0 - specProb, 0.05);
+                }
+                ro = h.pos + gN * 0.004;
+                rd = normalize(L);
+                prevWasSpecular = false;
+            }
+
+            // Russian Roulette after bounce 2
+            if (bounce >= 2u) {
+                float pSurvive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+                if (rand01(rng) > pSurvive) break;
+                throughput /= pSurvive;
+            }
+            ++bounce;
+        }
+
+        // Firefly protection on individual sample
+        sumDiffIrrad += min(max(pathDiffIrrad, vec3(0.0)), vec3(32.0));
+        sumSpecEmiss += min(max(pathSpecEmiss, vec3(0.0)), vec3(32.0));
+    }
+
+    accumDiffIrrad[bufIdx] = vec4(sumDiffIrrad, 1.0);
+    accumSpecEmiss[bufIdx] = vec4(sumSpecEmiss, 1.0);
+    gbufAlbedo[bufIdx]     = gAlb;
+    gbufNormDepth[bufIdx]  = gND;
+}
