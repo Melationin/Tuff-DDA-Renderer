@@ -2,9 +2,12 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer InDiffBuf     { vec4 inDiff[]; };
-layout(std430, set = 0, binding = 1) writeonly buffer OutDiffBuf   { vec4 outDiff[]; };
-layout(std430, set = 0, binding = 2) readonly buffer SpecEmissBuf  { vec4 specEmiss[]; };
+// Mode 0: SVGF variance-guided A-Trous pass (inBuf -> outBuf, channel = diffuse or specular)
+// Mode 1: Final recombine (inBuf=denoisedDiff, specBuf=denoisedSpec) + ACES Filmic -> outRgba
+// Mode 2: Pre-pass (normalize sums by invTotalSpp, compute per-pixel variance, 3x3 outlier firefly clamp)
+layout(std430, set = 0, binding = 0) readonly buffer InBuf         { vec4 inBuf[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf       { vec4 outBuf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer SpecBuf       { vec4 specBuf[]; };
 layout(std430, set = 0, binding = 3) readonly buffer GbufAlbedoBuf { vec4 gbufAlbedo[]; };
 layout(std430, set = 0, binding = 4) readonly buffer GbufNormBuf   { vec4 gbufNormDepth[]; };
 layout(std430, set = 0, binding = 5) writeonly buffer OutRgbaBuf   { uint outRgba[]; };
@@ -12,15 +15,19 @@ layout(std430, set = 0, binding = 5) writeonly buffer OutRgbaBuf   { uint outRgb
 layout(push_constant) uniform ResolvePC {
     uint width;
     uint bandRows;
-    uint mode;     // 0 = A-Trous denoise pass (inDiff -> outDiff), 1 = final ACES resolve (inDiff -> outRgba)
-    uint stepSize; // 1, 2, 4 for A-Trous passes
+    uint mode;     // 0 = A-Trous, 1 = final ACES resolve, 2 = normalize + variance + firefly pre-pass
+    uint stepSize; // 1, 2, 4, 8, 16 for A-Trous
     float invTotalSpp;
     float exposure;
-    uint pad0;
+    uint flags;    // bit 0: isSpecularChannel, bit 1: rawNoDenoise (in Mode 1, divide by invTotalSpp)
     uint pad1;
 } pc;
 
-const float kKernel[3] = float[3](1.0, 0.6667, 0.25);
+const float kKernel[3] = float[3](1.0, 0.6666667, 0.25);
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
 
 vec3 acesFilmic(vec3 x) {
     const float a = 2.51;
@@ -39,18 +46,104 @@ void main() {
     vec4 centerND = gbufNormDepth[idx];
     float centerDepth = centerND.w;
     vec3 centerNorm = centerND.xyz;
+    bool isSpec = (pc.flags & 1u) != 0u;
 
+    // ---- Mode 2: Normalize sums -> mean RGB + variance in .a + 3x3 same-normal firefly rejection ----
+    if (pc.mode == 2u) {
+        vec4 raw = inBuf[idx];
+        vec3 meanCol = raw.rgb * pc.invTotalSpp;
+        float m1 = luma(meanCol);
+        float m2 = raw.a * pc.invTotalSpp;
+        float var = max(0.0, m2 - m1 * m1);
+
+        // Do not firefly-clamp sky (depth==0) or direct emissive lights (depth<0)
+        if (centerDepth > 0.0) {
+            vec3 nbSum = vec3(0.0);
+            vec3 nbSqSum = vec3(0.0);
+            float nbCnt = 0.0;
+            float depthScale = max(centerDepth * 0.05, 0.4);
+            for (int dy = -1; dy <= 1; ++dy) {
+                int ny = int(p.y) + dy;
+                if (ny < 0 || ny >= int(pc.bandRows)) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int nx = int(p.x) + dx;
+                    if (nx < 0 || nx >= int(pc.width)) continue;
+                    uint nIdx = uint(ny) * pc.width + uint(nx);
+                    vec4 nND = gbufNormDepth[nIdx];
+                    if (nND.w <= 0.0) continue;
+                    if (dot(centerNorm, nND.xyz) < 0.90) continue;
+                    if (abs(centerDepth - nND.w) > depthScale) continue;
+                    vec3 nc = inBuf[nIdx].rgb * pc.invTotalSpp;
+                    nbSum += nc;
+                    nbSqSum += nc * nc;
+                    nbCnt += 1.0;
+                }
+            }
+            if (nbCnt >= 3.0) {
+                vec3 nbMean = nbSum / nbCnt;
+                vec3 nbStd = sqrt(max(vec3(0.0), nbSqSum / nbCnt - nbMean * nbMean));
+                // Reject isolated high-energy fireflies without dimming legitimate gradients
+                float clampK = isSpec ? 3.5 : 3.0;
+                vec3 hiBound = nbMean + nbStd * clampK + vec3(0.08);
+                if (luma(meanCol) > luma(hiBound)) {
+                    meanCol = min(meanCol, hiBound);
+                    float nl = luma(meanCol);
+                    var = min(var, nl * nl + 0.05);
+                }
+                // Blend spatial variance with sample variance for robust low-spp sigma estimate
+                float spatialVar = luma(nbStd * nbStd);
+                var = mix(var, max(var, spatialVar), 0.35);
+            }
+        }
+        outBuf[idx] = vec4(meanCol, var);
+        return;
+    }
+
+    // ---- Mode 0: SVGF Variance-Guided Edge-Preserving A-Trous Wavelet Pass ----
     if (pc.mode == 0u) {
-        vec3 cVal = inDiff[idx].rgb;
-        // Skip sky (depth == 0) and mirror/glass/emissive (depth < 0)
+        vec4 centerData = inBuf[idx];
+        vec3 cVal = centerData.rgb;
+        float cVar = max(centerData.a, 0.0);
+
+        // Skip sky (depth == 0) and direct emissive sources (depth < 0)
         if (centerDepth <= 0.0) {
-            outDiff[idx] = vec4(cVal, 1.0);
+            outBuf[idx] = centerData;
             return;
         }
-        float cLuma = dot(cVal, vec3(0.299, 0.587, 0.114)) * pc.invTotalSpp;
-        float depthScale = max(centerDepth * 0.045, 0.35);
-        vec3 accum = cVal;
+        // For diffuse channel, only denoise pixels that actually have demodulated diffuse albedo
+        vec4 cAlb = gbufAlbedo[idx];
+        if (!isSpec && cAlb.a <= 0.5) {
+            outBuf[idx] = centerData;
+            return;
+        }
+
+        // 3x3 Gaussian-filtered local variance (SVGF Eq. 4) stabilizes sigma against variance noise
+        float filtVar = cVar * 0.25;
+        float vWeight = 0.25;
+        for (int dy = -1; dy <= 1; ++dy) {
+            int ny = int(p.y) + dy;
+            if (ny < 0 || ny >= int(pc.bandRows)) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = int(p.x) + dx;
+                if (nx < 0 || nx >= int(pc.width)) continue;
+                uint nIdx = uint(ny) * pc.width + uint(nx);
+                if (gbufNormDepth[nIdx].w <= 0.0) continue;
+                float gw = (dx == 0 || dy == 0) ? 0.125 : 0.0625;
+                filtVar += max(inBuf[nIdx].a, 0.0) * gw;
+                vWeight += gw;
+            }
+        }
+        float sigmaL = sqrt(max(filtVar / max(vWeight, 1e-4), 1e-5));
+        float phiLuma = isSpec ? 1.8 : 3.2;
+        float cLuma = luma(cVal);
+        float depthScale = max(centerDepth * (isSpec ? 0.025 : 0.045), 0.30);
+
+        vec3 sumCol = cVal;
+        float sumVar = cVar;
         float wSum = 1.0;
+        float wSqSum = 1.0;
 
         int st = int(pc.stepSize);
         for (int dy = -2; dy <= 2; ++dy) {
@@ -64,31 +157,39 @@ void main() {
                 uint nIdx = uint(ny) * pc.width + uint(nx);
                 vec4 nND = gbufNormDepth[nIdx];
                 if (nND.w <= 0.0) continue;
+                if (!isSpec && gbufAlbedo[nIdx].a <= 0.5) continue;
 
-                // Strict normal + depth + luminance edge-stopping (preserves crisp block corners!)
+                // Normal edge-stopping (blocks sharp 90-degree corners completely!)
                 float ndot = max(dot(centerNorm, nND.xyz), 0.0);
-                if (ndot < 0.85) continue;
-                float wNorm = pow(ndot, 64.0);
+                if (ndot < 0.88) continue;
+                float wNorm = pow(ndot, isSpec ? 128.0 : 64.0);
+
+                // Depth edge-stopping (blocks foreground/background bleed!)
                 float dDiff = abs(centerDepth - nND.w) / depthScale;
                 float wDepth = exp(-dDiff * dDiff * 2.5);
 
-                vec3 nVal = inDiff[nIdx].rgb;
-                float nLuma = dot(nVal, vec3(0.299, 0.587, 0.114)) * pc.invTotalSpp;
-                float lDiff = abs(cLuma - nLuma) / max(cLuma * 0.85 + 0.25, 0.25);
-                float wLuma = exp(-lDiff * lDiff * 0.9);
+                // Variance-guided luminance edge-stopping (SVGF)
+                vec4 nData = inBuf[nIdx];
+                float nLuma = luma(nData.rgb);
+                float wLuma = exp(-abs(cLuma - nLuma) / max(phiLuma * sigmaL + 0.015, 0.015));
 
                 float w = kKernel[abs(dx)] * ky * wNorm * wDepth * wLuma;
-                accum += nVal * w;
+                sumCol += nData.rgb * w;
+                sumVar += max(nData.a, 0.0) * (w * w);
                 wSum += w;
+                wSqSum += w * w;
             }
         }
-        outDiff[idx] = vec4(accum / max(wSum, 1e-5), 1.0);
+        float invW = 1.0 / max(wSum, 1e-5);
+        outBuf[idx] = vec4(sumCol * invW, sumVar * invW * invW);
         return;
     }
 
-    // Mode 1: Final recombine (demodulated diffuse irradiance * crisp pixel-art albedo + specular/emissive)
-    vec3 diffIrrad = inDiff[idx].rgb * pc.invTotalSpp;
-    vec3 specRad   = specEmiss[idx].rgb * pc.invTotalSpp;
+    // ---- Mode 1: Final Recombine + Exposure + ACES Filmic Tone Mapping + sRGB ----
+    bool rawNoDenoise = (pc.flags & 2u) != 0u;
+    float scale = rawNoDenoise ? pc.invTotalSpp : 1.0;
+    vec3 diffIrrad = inBuf[idx].rgb * scale;
+    vec3 specRad   = specBuf[idx].rgb * scale;
     vec4 albAccum  = gbufAlbedo[idx];
     vec3 primAlb   = (albAccum.a > 0.5) ? (albAccum.rgb / albAccum.a) : vec3(0.0);
 

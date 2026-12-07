@@ -276,6 +276,7 @@ struct HeadlessCtx {
   AllocatedBuffer ptDiffA;
   AllocatedBuffer ptDiffB;
   AllocatedBuffer ptSpecEmiss;
+  AllocatedBuffer ptSpecB;
   AllocatedBuffer ptGbufAlbedo;
   AllocatedBuffer ptGbufNormDepth;
 
@@ -290,6 +291,8 @@ struct HeadlessCtx {
   VkPipeline ptResolvePipeline = VK_NULL_HANDLE;
   VkDescriptorSet ptResolveSetA2B = VK_NULL_HANDLE;
   VkDescriptorSet ptResolveSetB2A = VK_NULL_HANDLE;
+  VkDescriptorSet ptResolveSpecA2B = VK_NULL_HANDLE;
+  VkDescriptorSet ptResolveSpecB2A = VK_NULL_HANDLE;
 
   ~HeadlessCtx() {
     if (device != VK_NULL_HANDLE) {
@@ -330,6 +333,7 @@ struct HeadlessCtx {
     destroyImg(lightmapImage);
     destroyBuf(ptGbufNormDepth);
     destroyBuf(ptGbufAlbedo);
+    destroyBuf(ptSpecB);
     destroyBuf(ptSpecEmiss);
     destroyBuf(ptDiffB);
     destroyBuf(ptDiffA);
@@ -1123,14 +1127,14 @@ struct HeadlessCtx {
       return false;
     }
 
-    // 3. Descriptor pool & sets (1 PT set + 2 Resolve ping-pong sets)
+    // 3. Descriptor pool & sets (1 PT set + 4 Resolve ping-pong sets: Diff A<->B, Spec A<->B)
     const VkDescriptorPoolSize poolSizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 22},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 34},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 3;
+    dpci.maxSets = 5;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = poolSizes;
     res = vkCreateDescriptorPool(device, &dpci, nullptr, &descPool);
@@ -1139,11 +1143,12 @@ struct HeadlessCtx {
       return false;
     }
 
-    const VkDescriptorSetLayout layouts[3] = {setLayout, ptResolveSetLayout, ptResolveSetLayout};
-    VkDescriptorSet sets[3]{};
+    const VkDescriptorSetLayout layouts[5] = {
+        setLayout, ptResolveSetLayout, ptResolveSetLayout, ptResolveSetLayout, ptResolveSetLayout};
+    VkDescriptorSet sets[5]{};
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = descPool;
-    dsai.descriptorSetCount = 3;
+    dsai.descriptorSetCount = 5;
     dsai.pSetLayouts = layouts;
     res = vkAllocateDescriptorSets(device, &dsai, sets);
     if (res != VK_SUCCESS) {
@@ -1153,6 +1158,8 @@ struct HeadlessCtx {
     descSet = sets[0];
     ptResolveSetA2B = sets[1];
     ptResolveSetB2A = sets[2];
+    ptResolveSpecA2B = sets[3];
+    ptResolveSpecB2A = sets[4];
 
     const VkDescriptorBufferInfo uboInfo{uniformBuffer.buffer, 0, uniformBuffer.size};
     const VkDescriptorBufferInfo gridInfo{raymarchGridBuffer.buffer, 0, raymarchGridBuffer.size};
@@ -1165,12 +1172,13 @@ struct HeadlessCtx {
     const VkDescriptorBufferInfo lightInfo{raymarchLightBuffer.buffer, 0, raymarchLightBuffer.size};
     const VkDescriptorBufferInfo diffAInfo{ptDiffA.buffer, 0, ptDiffA.size};
     const VkDescriptorBufferInfo diffBInfo{ptDiffB.buffer, 0, ptDiffB.size};
-    const VkDescriptorBufferInfo specInfo{ptSpecEmiss.buffer, 0, ptSpecEmiss.size};
+    const VkDescriptorBufferInfo specAInfo{ptSpecEmiss.buffer, 0, ptSpecEmiss.size};
+    const VkDescriptorBufferInfo specBInfo{ptSpecB.buffer, 0, ptSpecB.size};
     const VkDescriptorBufferInfo albInfo{ptGbufAlbedo.buffer, 0, ptGbufAlbedo.size};
     const VkDescriptorBufferInfo ndInfo{ptGbufNormDepth.buffer, 0, ptGbufNormDepth.size};
     const VkDescriptorBufferInfo outInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
 
-    const VkWriteDescriptorSet writes[25] = {
+    const VkWriteDescriptorSet writes[37] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gridInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &maskInfo, nullptr},
@@ -1181,25 +1189,39 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfo, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lightInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 9, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffAInfo, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specAInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
 
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffAInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffBInfo, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specAInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
 
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffBInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffAInfo, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specAInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetB2A, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
+
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecA2B, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specAInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecA2B, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specBInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecA2B, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specAInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecA2B, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecA2B, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecA2B, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
+
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specBInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specAInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specAInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
     };
-    vkUpdateDescriptorSets(device, 25, writes, 0, nullptr);
+    vkUpdateDescriptorSets(device, 37, writes, 0, nullptr);
     return true;
   }
 
@@ -1284,9 +1306,9 @@ bool runHeadlessRaymarchSnapshots(
   // Allocate only a single row-band buffer and stream directly to PNG
   uint32_t maxBandRows = 1080u;
   if (cfg.pathTrace) {
-    // Keep 5 vec4 HDR band buffers + output <= ~192 MB VRAM even at 8K/16K!
-    const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 84ull;
-    const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (192ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
+    // Keep 6 vec4 HDR band buffers + output <= ~200 MB VRAM even at 8K/16K!
+    const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 100ull;
+    const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (200ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
     maxBandRows = std::clamp(capByVram, 64u, 540u);
   }
   const uint32_t bandCapacityRows = std::min<uint32_t>(cfg.height, maxBandRows);
@@ -1313,6 +1335,7 @@ bool runHeadlessRaymarchSnapshots(
     if (!ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffA, outError) ||
         !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffB, outError) ||
         !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptSpecEmiss, outError) ||
+        !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptSpecB, outError) ||
         !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufAlbedo, outError) ||
         !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufNormDepth, outError)) {
       return false;
@@ -1485,34 +1508,48 @@ bool runHeadlessRaymarchSnapshots(
           }
         }
 
-        // Edge-preserving A-Trous GI denoiser (3 passes: step 1, 2, 4) + ACES Filmic resolve + readback
+        // SVGF Variance-Guided Denoiser (Pre-pass firefly rejection + 5-pass Diffuse + 3-pass Specular) + ACES Filmic Resolve
         if (!ctx.beginCmd(outError)) return false;
         vkCmdResetQueryPool(ctx.cmd, ctx.queryPool, 0, 2);
         vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx.queryPool, 0);
         vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.ptResolvePipeline);
 
         const float invSpp = 1.0f / static_cast<float>(totalSpp);
-        VkDescriptorSet finalSet = ctx.ptResolveSetA2B;
-        if (cfg.ptDenoise) {
-          const uint32_t steps[3] = {1u, 2u, 4u};
-          for (int pass = 0; pass < 3; ++pass) {
-            VkDescriptorSet curSet = (pass % 2 == 0) ? ctx.ptResolveSetA2B : ctx.ptResolveSetB2A;
-            VkBuffer writtenBuf = (pass % 2 == 0) ? ctx.ptDiffB.buffer : ctx.ptDiffA.buffer;
-            const PathTraceResolvePC rPc{cfg.width, bandRows, 0u, steps[pass], invSpp, cfg.ptExposure, 0u, 0u};
-            vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.ptResolvePipelineLayout, 0, 1, &curSet, 0, nullptr);
-            vkCmdPushConstants(ctx.cmd, ctx.ptResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rPc), &rPc);
-            vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+        auto dispatchResolve = [&](VkDescriptorSet dset, VkBuffer writtenBuf, uint32_t mode, uint32_t step, uint32_t flags) {
+          const PathTraceResolvePC rPc{cfg.width, bandRows, mode, step, invSpp, cfg.ptExposure, flags, 0u};
+          vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.ptResolvePipelineLayout, 0, 1, &dset, 0, nullptr);
+          vkCmdPushConstants(ctx.cmd, ctx.ptResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rPc), &rPc);
+          vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+          if (writtenBuf != VK_NULL_HANDLE) {
             cmdBufferBarrier(ctx.cmd, writtenBuf,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
           }
-          finalSet = ctx.ptResolveSetB2A; // pass 2 wrote ptDiffB; B2A reads ptDiffB at binding 0!
+        };
+
+        if (cfg.ptDenoise) {
+          // 1. Diffuse channel: Pre-pass (A->B) + 5 variance-guided A-Trous passes (1,2,4,8,16 -> lands back in A!)
+          dispatchResolve(ctx.ptResolveSetA2B, ctx.ptDiffB.buffer, 2u, 1u, 0u);
+          const uint32_t diffSteps[5] = {1u, 2u, 4u, 8u, 16u};
+          for (int pass = 0; pass < 5; ++pass) {
+            const bool bToA = (pass % 2 == 0);
+            dispatchResolve(bToA ? ctx.ptResolveSetB2A : ctx.ptResolveSetA2B,
+                            bToA ? ctx.ptDiffA.buffer : ctx.ptDiffB.buffer,
+                            0u, diffSteps[pass], 0u);
+          }
+          // 2. Specular/Glass channel: Pre-pass (A->B) + 3 tight A-Trous passes (1,2,4 -> lands back in SpecA!)
+          dispatchResolve(ctx.ptResolveSpecA2B, ctx.ptSpecB.buffer, 2u, 1u, 1u);
+          const uint32_t specSteps[3] = {1u, 2u, 4u};
+          for (int pass = 0; pass < 3; ++pass) {
+            const bool bToA = (pass % 2 == 0);
+            dispatchResolve(bToA ? ctx.ptResolveSpecB2A : ctx.ptResolveSpecA2B,
+                            bToA ? ctx.ptSpecEmiss.buffer : ctx.ptSpecB.buffer,
+                            0u, specSteps[pass], 1u);
+          }
         }
 
-        const PathTraceResolvePC finalPc{cfg.width, bandRows, 1u, 1u, invSpp, cfg.ptExposure, 0u, 0u};
-        vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.ptResolvePipelineLayout, 0, 1, &finalSet, 0, nullptr);
-        vkCmdPushConstants(ctx.cmd, ctx.ptResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(finalPc), &finalPc);
-        vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+        // 3. Final ACES Filmic recombine (reads ptDiffA + ptSpecEmiss -> outPixelBuffer)
+        dispatchResolve(ctx.ptResolveSetA2B, VK_NULL_HANDLE, 1u, 1u, cfg.ptDenoise ? 0u : 2u);
         vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
 
         cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
