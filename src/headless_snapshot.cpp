@@ -67,6 +67,331 @@ struct PathTraceResolvePC {
 };
 static_assert(sizeof(PathTraceResolvePC) == 32, "PathTraceResolvePC must be 32 bytes");
 
+struct EmissiveLightGpu {
+  float posScale[4]; // xyz = grid-space voxel center, w = unbiased subsample weightScale
+  float radCdf[4];   // rgb = linear emissive radiance, w = global power CDF in (0..1]
+};
+static_assert(sizeof(EmissiveLightGpu) == 32, "EmissiveLightGpu must be 32 bytes");
+
+struct EmissiveCellGpu {
+  uint32_t offset;
+  uint32_t count;
+};
+static_assert(sizeof(EmissiveCellGpu) == 8, "EmissiveCellGpu must be 8 bytes");
+
+struct BuiltEmissiveGrid {
+  std::vector<EmissiveLightGpu> lights;
+  std::vector<EmissiveCellGpu> cells;
+  uint32_t macroDimX = 1;
+  uint32_t macroDimY = 1;
+  uint32_t macroDimZ = 1;
+  uint32_t macroShift = 1; // 1 => 32x32x32 voxels/cell, 2 => 64x64x64 voxels/cell
+  float totalGlobalPower = 0.0f;
+  uint32_t rawFoundCount = 0;
+  double buildMs = 0.0;
+};
+
+glm::vec3 evalBlockEmissiveRadianceCpu(const AssetPack& assets, uint32_t stateId) {
+  if (stateId == 0u || stateId >= assets.blockInfos.size()) return glm::vec3(0.0f);
+  const BlockRenderInfo& bi = assets.blockInfos[stateId];
+  const uint32_t pbr = bi.pad[2];
+  const uint32_t emByte = pbr & 0xFFu;
+  if (emByte == 0u) return glm::vec3(0.0f);
+
+  const float emission = (static_cast<float>(emByte) / 255.0f) * 14.0f;
+  const uint32_t emissTint = (pbr >> 28u) & 0xFu;
+
+  // Estimate average linear albedo from face 0 texture mip (top mip = average color!)
+  glm::vec3 linAlb(0.75f);
+  const uint32_t texLayer = bi.faceTex[0] & 0xFFFu;
+  const auto& atlas = assets.blockTextures;
+  if (!atlas.mips.empty() && texLayer < atlas.layerCount) {
+    const auto& smallestMip = atlas.mips.back();
+    const uint32_t mW = std::max(1u, atlas.width >> (atlas.mips.size() - 1u));
+    const uint32_t mH = std::max(1u, atlas.height >> (atlas.mips.size() - 1u));
+    const size_t stride = size_t(mW) * mH * 4u;
+    if ((size_t(texLayer) + 1u) * stride <= smallestMip.size()) {
+      double r = 0.0, g = 0.0, b = 0.0, w = 0.0;
+      const uint8_t* ptr = smallestMip.data() + size_t(texLayer) * stride;
+      for (size_t i = 0; i < size_t(mW) * mH; ++i) {
+        const float a = static_cast<float>(ptr[i * 4u + 3u]) / 255.0f;
+        if (a > 0.05f) {
+          r += std::pow(static_cast<float>(ptr[i * 4u + 0u]) / 255.0f, 2.2f) * a;
+          g += std::pow(static_cast<float>(ptr[i * 4u + 1u]) / 255.0f, 2.2f) * a;
+          b += std::pow(static_cast<float>(ptr[i * 4u + 2u]) / 255.0f, 2.2f) * a;
+          w += a;
+        }
+      }
+      if (w > 1e-4) {
+        linAlb = glm::vec3(static_cast<float>(r / w), static_cast<float>(g / w), static_cast<float>(b / w));
+      }
+    }
+  }
+
+  glm::vec3 eCol;
+  if (emissTint == 1u)      eCol = glm::mix(linAlb, glm::vec3(1.0f, 0.62f, 0.24f), 0.55f);
+  else if (emissTint == 2u) eCol = glm::mix(linAlb, glm::vec3(0.45f, 0.92f, 1.0f), 0.45f);
+  else if (emissTint == 3u) eCol = glm::mix(linAlb, glm::vec3(1.0f, 0.14f, 0.04f), 0.60f);
+  else if (emissTint == 4u) eCol = glm::mix(linAlb, glm::vec3(0.72f, 0.30f, 1.0f), 0.50f);
+  else if (emissTint == 5u) eCol = glm::mix(linAlb, glm::vec3(1.0f, 0.36f, 0.05f), 0.50f);
+  else                      eCol = glm::max(linAlb, glm::vec3(0.35f));
+
+  return eCol * emission;
+}
+
+BuiltEmissiveGrid buildEmissiveLightGrid(const AssetPack& assets, const RaymarchWorldData& rmWorld) {
+  const auto t0 = std::chrono::steady_clock::now();
+  BuiltEmissiveGrid out{};
+
+  const size_t nBlocks = assets.blockInfos.size();
+  std::vector<uint8_t> isEmissive(nBlocks, 0u);
+  std::vector<uint8_t> isOccluder(nBlocks, 0u);
+  std::vector<glm::vec3> blockRad(nBlocks, glm::vec3(0.0f));
+  std::vector<float> blockArea(nBlocks, 1.0f);
+  bool anyEmissiveBlock = false;
+  for (size_t sid = 1; sid < nBlocks; ++sid) {
+    const BlockRenderInfo& bi = assets.blockInfos[sid];
+    if (((bi.meta >> 4u) & 1u) != 0u) {
+      isOccluder[sid] = 1u;
+    }
+    const uint32_t emByte = bi.pad[2] & 0xFFu;
+    if (emByte >= 20u) {
+      isEmissive[sid] = 1u;
+      blockRad[sid] = evalBlockEmissiveRadianceCpu(assets, static_cast<uint32_t>(sid));
+      float area = 1.0f;
+      if (bi.bakedQuadCount > 0u && bi.bakedQuadOffset + bi.bakedQuadCount <= assets.bakedQuads.size()) {
+        float quadArea = 0.0f;
+        for (uint32_t qi = 0u; qi < bi.bakedQuadCount; ++qi) {
+          const BakedQuadGpu& q = assets.bakedQuads[bi.bakedQuadOffset + qi];
+          const glm::vec3 p0(q.pos[0][0], q.pos[0][1], q.pos[0][2]);
+          const glm::vec3 p1(q.pos[1][0], q.pos[1][1], q.pos[1][2]);
+          const glm::vec3 p3(q.pos[3][0], q.pos[3][1], q.pos[3][2]);
+          quadArea += glm::length(glm::cross(p1 - p0, p3 - p0));
+        }
+        area = std::clamp(quadArea * 0.25f, 0.14f, 1.0f);
+      }
+      blockArea[sid] = area;
+      anyEmissiveBlock = true;
+    }
+  }
+  if (!anyEmissiveBlock) {
+    out.cells.resize(1, {0u, 0u});
+    out.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return out;
+  }
+
+  // Choose macro-cell size (32^3 or 64^3 voxels) so macro-cell table stays <= ~2 MB VRAM
+  uint32_t shift = 1u;
+  while (shift < 3u) {
+    const uint32_t mx = (rmWorld.dimSecX + (1u << shift) - 1u) >> shift;
+    const uint32_t my = (rmWorld.dimSecY + (1u << shift) - 1u) >> shift;
+    const uint32_t mz = (rmWorld.dimSecZ + (1u << shift) - 1u) >> shift;
+    if (uint64_t(mx) * my * mz <= 262144ull) break;
+    ++shift;
+  }
+  out.macroShift = shift;
+  out.macroDimX = std::max(1u, (rmWorld.dimSecX + (1u << shift) - 1u) >> shift);
+  out.macroDimY = std::max(1u, (rmWorld.dimSecY + (1u << shift) - 1u) >> shift);
+  out.macroDimZ = std::max(1u, (rmWorld.dimSecZ + (1u << shift) - 1u) >> shift);
+  const size_t totalCells = size_t(out.macroDimX) * out.macroDimY * out.macroDimZ;
+
+  struct RawLight {
+    uint32_t cellIdx;
+    float x, y, z;
+    float weightScale;
+    glm::vec3 rad;
+  };
+  std::vector<RawLight> raw;
+  raw.reserve(16384u);
+
+  const uint32_t strideZ = rmWorld.dimSecX;
+  const uint32_t strideY = rmWorld.dimSecX * rmWorld.dimSecZ;
+  auto calcCellIdx = [&](uint32_t sx, uint32_t sy, uint32_t sz) -> uint32_t {
+    const uint32_t cx = sx >> shift;
+    const uint32_t cy = sy >> shift;
+    const uint32_t cz = sz >> shift;
+    return cx + cz * out.macroDimX + cy * out.macroDimX * out.macroDimZ;
+  };
+
+  auto sampleVoxelFast = [&](int32_t gx, int32_t gy, int32_t gz) -> uint16_t {
+    if (gx < 0 || gy < 0 || gz < 0) return 0u;
+    const uint32_t sx = static_cast<uint32_t>(gx >> 4);
+    const uint32_t sy = static_cast<uint32_t>(gy >> 4);
+    const uint32_t sz = static_cast<uint32_t>(gz >> 4);
+    if (sx >= rmWorld.dimSecX || sy >= rmWorld.dimSecY || sz >= rmWorld.dimSecZ) return 0u;
+    const int32_t e = rmWorld.sectionGrid[size_t(sy) * strideY + size_t(sz) * strideZ + sx];
+    if (e == 0) return 0u;
+    if (e < 0) return static_cast<uint16_t>(-(e + 1));
+    const uint32_t lv = static_cast<uint32_t>((gx & 15) + ((gz & 15) << 4) + ((gy & 15) << 8));
+    return rmWorld.readBrickVoxel(static_cast<uint32_t>(e - 1), lv);
+  };
+  auto isOccludedAt = [&](int32_t gx, int32_t gy, int32_t gz) -> bool {
+    const uint16_t nb = sampleVoxelFast(gx, gy, gz);
+    return (nb < nBlocks) && (isOccluder[nb] != 0u);
+  };
+
+  for (uint32_t sy = 0; sy < rmWorld.dimSecY; ++sy) {
+    for (uint32_t sz = 0; sz < rmWorld.dimSecZ; ++sz) {
+      const size_t rowBase = size_t(sy) * strideY + size_t(sz) * strideZ;
+      for (uint32_t sx = 0; sx < rmWorld.dimSecX; ++sx) {
+        const int32_t entry = rmWorld.sectionGrid[rowBase + sx];
+        if (entry == 0) continue;
+        const uint32_t cIdx = calcCellIdx(sx, sy, sz);
+        if (entry < 0) {
+          const uint32_t sid = static_cast<uint32_t>(-(entry + 1));
+          if (sid < nBlocks && isEmissive[sid]) {
+            // Skip completely buried uniform emissive sections
+            bool anyExposed = false;
+            const int32_t ds[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+            for (int d = 0; d < 6; ++d) {
+              const int32_t nsx = int32_t(sx) + ds[d][0];
+              const int32_t nsy = int32_t(sy) + ds[d][1];
+              const int32_t nsz = int32_t(sz) + ds[d][2];
+              if (nsx < 0 || nsy < 0 || nsz < 0 ||
+                  nsx >= int32_t(rmWorld.dimSecX) || nsy >= int32_t(rmWorld.dimSecY) || nsz >= int32_t(rmWorld.dimSecZ)) {
+                anyExposed = true; break;
+              }
+              const int32_t ne = rmWorld.sectionGrid[size_t(nsy) * strideY + size_t(nsz) * strideZ + size_t(nsx)];
+              if (ne >= 0) { anyExposed = true; break; }
+              const uint32_t nsid = static_cast<uint32_t>(-(ne + 1));
+              if (nsid >= nBlocks || isOccluder[nsid] == 0u) { anyExposed = true; break; }
+            }
+            if (anyExposed) {
+              // Uniform emissive section: sample 2x2x2 strided representatives with 512x area weight
+              for (int ly = 4; ly < 16; ly += 8) {
+                for (int lz = 4; lz < 16; lz += 8) {
+                  for (int lx = 4; lx < 16; lx += 8) {
+                    raw.push_back({cIdx, float(sx * 16u + lx) + 0.5f, float(sy * 16u + ly) + 0.5f,
+                                   float(sz * 16u + lz) + 0.5f, 512.0f, blockRad[sid]});
+                  }
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        const uint32_t brickIdx = static_cast<uint32_t>(entry - 1);
+        const RaymarchBrickMeta& m = rmWorld.brickMeta[brickIdx];
+        const uint32_t bpeLog2 = m.packInfo & 7u;
+        const uint32_t palWords = m.packInfo >> 3u;
+        // Fast local-palette pre-filter: skip 98% of non-emissive bricks in nanoseconds!
+        if (bpeLog2 < 4u) {
+          bool brickHasEmissive = false;
+          for (uint32_t pw = 0; pw < palWords; ++pw) {
+            const uint32_t w = rmWorld.brickVoxels[m.dataOffset + pw];
+            const uint16_t s0 = static_cast<uint16_t>(w & 0xFFFFu);
+            const uint16_t s1 = static_cast<uint16_t>(w >> 16u);
+            if ((s0 < nBlocks && isEmissive[s0]) || (s1 < nBlocks && isEmissive[s1])) {
+              brickHasEmissive = true;
+              break;
+            }
+          }
+          if (!brickHasEmissive) continue;
+        }
+
+        const int32_t baseX = static_cast<int32_t>(sx * 16u);
+        const int32_t baseY = static_cast<int32_t>(sy * 16u);
+        const int32_t baseZ = static_cast<int32_t>(sz * 16u);
+        for (uint32_t vIdx = 0; vIdx < 4096u; ++vIdx) {
+          const uint16_t sid = rmWorld.readBrickVoxel(brickIdx, vIdx);
+          if (sid < nBlocks && isEmissive[sid]) {
+            const int32_t lx = static_cast<int32_t>(vIdx & 15u);
+            const int32_t lz = static_cast<int32_t>((vIdx >> 4u) & 15u);
+            const int32_t ly = static_cast<int32_t>(vIdx >> 8u);
+            const int32_t gx = baseX + lx;
+            const int32_t gy = baseY + ly;
+            const int32_t gz = baseZ + lz;
+            // Cull completely buried emissive blocks (all 6 neighbors opaque occluders -> zero emitted light!)
+            if (isOccludedAt(gx + 1, gy, gz) && isOccludedAt(gx - 1, gy, gz) &&
+                isOccludedAt(gx, gy + 1, gz) && isOccludedAt(gx, gy - 1, gz) &&
+                isOccludedAt(gx, gy, gz + 1) && isOccludedAt(gx, gy, gz - 1)) {
+              continue;
+            }
+            raw.push_back({cIdx, float(gx) + 0.5f, float(gy) + 0.5f,
+                           float(gz) + 0.5f, blockArea[sid], blockRad[sid]});
+          }
+        }
+      }
+    }
+  }
+
+  out.rawFoundCount = static_cast<uint32_t>(raw.size());
+  out.cells.assign(totalCells, {0u, 0u});
+  if (raw.empty()) {
+    out.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return out;
+  }
+
+  // Sort by macro-cell index so each cell owns a contiguous range in EmissiveLightGpu[]
+  std::sort(raw.begin(), raw.end(), [](const RawLight& a, const RawLight& b) {
+    return a.cellIdx < b.cellIdx;
+  });
+
+  // Cap total GPU lights at 65,536 via per-cell proportional subsampling (unbiased energy scaling!)
+  constexpr size_t kMaxGpuLights = 65536u;
+  std::vector<RawLight> kept;
+  if (raw.size() <= kMaxGpuLights) {
+    kept = std::move(raw);
+  } else {
+    kept.reserve(kMaxGpuLights);
+    const double keepRatio = static_cast<double>(kMaxGpuLights) / static_cast<double>(raw.size());
+    size_t i = 0;
+    while (i < raw.size()) {
+      const uint32_t cIdx = raw[i].cellIdx;
+      size_t j = i + 1u;
+      while (j < raw.size() && raw[j].cellIdx == cIdx) ++j;
+      const size_t cellCnt = j - i;
+      const size_t target = std::max<size_t>(1u, static_cast<size_t>(std::round(cellCnt * keepRatio)));
+      const size_t take = std::min(cellCnt, target);
+      const float scaleUp = static_cast<float>(cellCnt) / static_cast<float>(take);
+      for (size_t k = 0; k < take; ++k) {
+        const size_t pick = i + (k * cellCnt) / take;
+        RawLight rl = raw[pick];
+        rl.weightScale *= scaleUp;
+        kept.push_back(rl);
+      }
+      i = j;
+    }
+  }
+
+  out.lights.resize(kept.size());
+  double totalPower = 0.0;
+  for (size_t i = 0; i < kept.size(); ++i) {
+    const float lum = 0.299f * kept[i].rad.r + 0.587f * kept[i].rad.g + 0.114f * kept[i].rad.b;
+    totalPower += static_cast<double>(lum) * static_cast<double>(kept[i].weightScale);
+  }
+  const double invPower = (totalPower > 1e-6) ? (1.0 / totalPower) : 1.0;
+
+  double accumPower = 0.0;
+  for (size_t i = 0; i < kept.size(); ++i) {
+    const auto& rl = kept[i];
+    const float lum = 0.299f * rl.rad.r + 0.587f * rl.rad.g + 0.114f * rl.rad.b;
+    accumPower += static_cast<double>(lum) * static_cast<double>(rl.weightScale);
+    EmissiveLightGpu g{};
+    g.posScale[0] = rl.x;
+    g.posScale[1] = rl.y;
+    g.posScale[2] = rl.z;
+    g.posScale[3] = rl.weightScale;
+    g.radCdf[0] = rl.rad.r;
+    g.radCdf[1] = rl.rad.g;
+    g.radCdf[2] = rl.rad.b;
+    g.radCdf[3] = static_cast<float>(std::min(1.0, accumPower * invPower));
+    out.lights[i] = g;
+
+    if (out.cells[rl.cellIdx].count == 0u) {
+      out.cells[rl.cellIdx].offset = static_cast<uint32_t>(i);
+    }
+    ++out.cells[rl.cellIdx].count;
+  }
+  if (!out.lights.empty()) {
+    out.lights.back().radCdf[3] = 1.0f;
+  }
+  out.totalGlobalPower = static_cast<float>(totalPower);
+  out.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return out;
+}
+
 struct AllocatedBuffer {
   VkBuffer buffer = VK_NULL_HANDLE;
   VmaAllocation allocation = VK_NULL_HANDLE;
@@ -279,6 +604,8 @@ struct HeadlessCtx {
   AllocatedBuffer ptSpecB;
   AllocatedBuffer ptGbufAlbedo;
   AllocatedBuffer ptGbufNormDepth;
+  AllocatedBuffer ptEmissiveLightBuf;
+  AllocatedBuffer ptEmissiveCellBuf;
 
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
   VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
@@ -331,6 +658,8 @@ struct HeadlessCtx {
 
     destroyImg(blockTexImage);
     destroyImg(lightmapImage);
+    destroyBuf(ptEmissiveCellBuf);
+    destroyBuf(ptEmissiveLightBuf);
     destroyBuf(ptGbufNormDepth);
     destroyBuf(ptGbufAlbedo);
     destroyBuf(ptSpecB);
@@ -1008,8 +1337,8 @@ struct HeadlessCtx {
   }
 
   bool createPathTracePipelines(const std::filesystem::path& shaderDir, std::string& error) {
-    // 1. Path tracer compute pipeline (13 bindings)
-    const VkDescriptorSetLayoutBinding ptBindings[13] = {
+    // 1. Path tracer compute pipeline (15 bindings: 13 core + 2 emissive RIS light/cell SSBOs)
+    const VkDescriptorSetLayoutBinding ptBindings[15] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1023,9 +1352,11 @@ struct HeadlessCtx {
         {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dslci.bindingCount = 13;
+    dslci.bindingCount = 15;
     dslci.pBindings = ptBindings;
     VkResult res = vkCreateDescriptorSetLayout(device, &dslci, nullptr, &setLayout);
     if (res != VK_SUCCESS) {
@@ -1130,7 +1461,7 @@ struct HeadlessCtx {
     // 3. Descriptor pool & sets (1 PT set + 4 Resolve ping-pong sets: Diff A<->B, Spec A<->B)
     const VkDescriptorPoolSize poolSizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 34},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 36},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1176,9 +1507,11 @@ struct HeadlessCtx {
     const VkDescriptorBufferInfo specBInfo{ptSpecB.buffer, 0, ptSpecB.size};
     const VkDescriptorBufferInfo albInfo{ptGbufAlbedo.buffer, 0, ptGbufAlbedo.size};
     const VkDescriptorBufferInfo ndInfo{ptGbufNormDepth.buffer, 0, ptGbufNormDepth.size};
+    const VkDescriptorBufferInfo emLightInfo{ptEmissiveLightBuf.buffer, 0, ptEmissiveLightBuf.size};
+    const VkDescriptorBufferInfo emCellInfo{ptEmissiveCellBuf.buffer, 0, ptEmissiveCellBuf.size};
     const VkDescriptorBufferInfo outInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
 
-    const VkWriteDescriptorSet writes[37] = {
+    const VkWriteDescriptorSet writes[39] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gridInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &maskInfo, nullptr},
@@ -1192,6 +1525,8 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &specAInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &albInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 13, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &emLightInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &emCellInfo, nullptr},
 
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffAInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffBInfo, nullptr},
@@ -1221,7 +1556,7 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
     };
-    vkUpdateDescriptorSets(device, 37, writes, 0, nullptr);
+    vkUpdateDescriptorSets(device, 39, writes, 0, nullptr);
     return true;
   }
 
@@ -1300,15 +1635,35 @@ bool runHeadlessRaymarchSnapshots(
                                ctx.raymarchLightBuffer, outError)) {
     return false;
   }
+  BuiltEmissiveGrid emissiveGrid;
+  if (cfg.pathTrace) {
+    emissiveGrid = buildEmissiveLightGrid(assets, rmWorld);
+    std::printf("[PathTrace] Emissive RIS light grid: %u raw -> %zu GPU lights (macro %ux%ux%u, %.2f ms)\n",
+                emissiveGrid.rawFoundCount, emissiveGrid.lights.size(),
+                emissiveGrid.macroDimX, emissiveGrid.macroDimY, emissiveGrid.macroDimZ,
+                emissiveGrid.buildMs);
+    if (!ctx.uploadStorageBuffer(emissiveGrid.lights.empty() ? nullptr : emissiveGrid.lights.data(),
+                                 VkDeviceSize(emissiveGrid.lights.size()) * sizeof(EmissiveLightGpu),
+                                 ctx.ptEmissiveLightBuf, outError) ||
+        !ctx.uploadStorageBuffer(emissiveGrid.cells.empty() ? nullptr : emissiveGrid.cells.data(),
+                                 VkDeviceSize(emissiveGrid.cells.size()) * sizeof(EmissiveCellGpu),
+                                 ctx.ptEmissiveCellBuf, outError)) {
+      return false;
+    }
+    std::vector<EmissiveLightGpu>().swap(emissiveGrid.lights);
+    std::vector<EmissiveCellGpu>().swap(emissiveGrid.cells);
+  }
+  const uint32_t gpuEmissiveLightCount = static_cast<uint32_t>(
+      (cfg.pathTrace && emissiveGrid.rawFoundCount > 0u) ? (ctx.ptEmissiveLightBuf.size / sizeof(EmissiveLightGpu)) : 0u);
   // Immediately release CPU-side raymarch arrays now that all GPU buffers are resident!
   rmWorld.clearCpuData();
 
   // Allocate only a single row-band buffer and stream directly to PNG
   uint32_t maxBandRows = 1080u;
   if (cfg.pathTrace) {
-    // Keep 6 vec4 HDR band buffers + output <= ~200 MB VRAM even at 8K/16K!
+    // Keep 6 vec4 HDR band buffers + output <= ~420 MB VRAM even at 16K/32K!
     const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 100ull;
-    const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (200ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
+    const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (420ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
     maxBandRows = std::clamp(capByVram, 64u, 540u);
   }
   const uint32_t bandCapacityRows = std::min<uint32_t>(cfg.height, maxBandRows);
@@ -1459,6 +1814,21 @@ bool runHeadlessRaymarchSnapshots(
     ubo.sliceBounds[2] = cfg.slice.enabled ? 1.0f : 0.0f;
     ubo.lodParams[2] = cfg.ptExposure;
     ubo.lodParams[3] = 0.022f; // soft sun angular radius (~1.26 deg)
+    ubo.maxDrawsPerPass[0] = emissiveGrid.macroDimX;
+    ubo.maxDrawsPerPass[1] = emissiveGrid.macroDimY;
+    ubo.maxDrawsPerPass[2] = emissiveGrid.macroDimZ;
+    ubo.maxDrawsPerPass[3] = emissiveGrid.macroShift;
+    ubo.maxMeshletsPerBin[0] = gpuEmissiveLightCount;
+    uint32_t powerBits = 0u;
+    std::memcpy(&powerBits, &emissiveGrid.totalGlobalPower, sizeof(powerBits));
+    ubo.maxMeshletsPerBin[1] = powerBits;
+    const float subRatio = (gpuEmissiveLightCount > 0u)
+                               ? std::max(1.0f, static_cast<float>(emissiveGrid.rawFoundCount) /
+                                                    static_cast<float>(gpuEmissiveLightCount))
+                               : 1.0f;
+    uint32_t subRatioBits = 0u;
+    std::memcpy(&subRatioBits, &subRatio, sizeof(subRatioBits));
+    ubo.maxMeshletsPerBin[2] = subRatioBits;
 
     std::memcpy(ctx.uniformBuffer.info.pMappedData, &ubo, sizeof(ubo));
     vmaFlushAllocation(ctx.allocator, ctx.uniformBuffer.allocation, 0, sizeof(ubo));
@@ -1480,8 +1850,11 @@ bool runHeadlessRaymarchSnapshots(
 
       if (cfg.pathTrace) {
         const uint32_t totalSpp = std::max(1u, cfg.ptSpp);
-        const uint32_t sppPerSubmit = (VkDeviceSize(cfg.width) * bandRows > 2'500'000ull) ? 2u : 4u;
+        const VkDeviceSize bandPx = VkDeviceSize(cfg.width) * VkDeviceSize(bandRows);
+        const uint32_t sppPerSubmit = (bandPx > 3'200'000ull) ? 1u : ((bandPx > 1'800'000ull) ? 2u : 4u);
         const uint32_t ptFlags = (view.orthographic ? 1u : 0u) | (cfg.slice.enabled ? 2u : 0u);
+        const uint32_t totalBands = (cfg.height + maxBandRows - 1u) / maxBandRows;
+        const uint32_t bandIndex = yOff / maxBandRows + 1u;
 
         // Progressive multi-submit Monte Carlo accumulation (never triggers Windows 2s TDR!)
         for (uint32_t sStart = 0u; sStart < totalSpp; sStart += sppPerSubmit) {
@@ -1537,15 +1910,11 @@ bool runHeadlessRaymarchSnapshots(
                             bToA ? ctx.ptDiffA.buffer : ctx.ptDiffB.buffer,
                             0u, diffSteps[pass], 0u);
           }
-          // 2. Specular/Glass channel: Pre-pass (A->B) + 3 tight A-Trous passes (1,2,4 -> lands back in SpecA!)
+          // 2. Specular/Glass channel: Pre-pass (A->B) + 2 tight RGB-aware A-Trous passes (1,2 -> wait: odd count lands in A!)
+          // Note: Pre-pass writes A->B, so 1 pass (B->A) or 3 passes (B->A->B->A) lands in SpecA.
+          // Use 1 tight step=1 pass (B->A) to keep behind-glass buildings & mirror reflections 100% razor-sharp!
           dispatchResolve(ctx.ptResolveSpecA2B, ctx.ptSpecB.buffer, 2u, 1u, 1u);
-          const uint32_t specSteps[3] = {1u, 2u, 4u};
-          for (int pass = 0; pass < 3; ++pass) {
-            const bool bToA = (pass % 2 == 0);
-            dispatchResolve(bToA ? ctx.ptResolveSpecB2A : ctx.ptResolveSpecA2B,
-                            bToA ? ctx.ptSpecEmiss.buffer : ctx.ptSpecB.buffer,
-                            0u, specSteps[pass], 1u);
-          }
+          dispatchResolve(ctx.ptResolveSpecB2A, ctx.ptSpecEmiss.buffer, 0u, 1u, 1u);
         }
 
         // 3. Final ACES Filmic recombine (reads ptDiffA + ptSpecEmiss -> outPixelBuffer)
@@ -1565,6 +1934,11 @@ bool runHeadlessRaymarchSnapshots(
         if (vkGetQueryPoolResults(ctx.device, ctx.queryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
           gpuMs += static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx.timestampPeriodNs) * 1e-6;
+        }
+        if (totalBands > 4u && (bandIndex == 1u || bandIndex == totalBands || (bandIndex % 4u) == 0u)) {
+          std::printf("[PathTrace] Band %u/%u (rows %u..%u) elapsed GPU %.1f s\n",
+                      bandIndex, totalBands, yOff, yOff + bandRows - 1u, gpuMs * 1e-3);
+          std::fflush(stdout);
         }
       } else {
         const SnapshotPushConstants pc{
@@ -1635,7 +2009,7 @@ bool runHeadlessRaymarchSnapshots(
     if (cfg.pathTrace) {
       std::printf("[PathTrace] [%s] %ux%u (%u spp, %u bounces%s): GPU %.2f ms, PNG save %.2f ms -> %s\n",
                   tag.c_str(), cfg.width, cfg.height, cfg.ptSpp, cfg.ptBounces,
-                  cfg.ptDenoise ? ", A-Trous" : "", gpuMs, saveMs, view.outputPath.string().c_str());
+                  cfg.ptDenoise ? ", SVGF+RIS" : ", RIS", gpuMs, saveMs, view.outputPath.string().c_str());
     } else {
       std::printf("[HeadlessSnapshot] [%s] %ux%u (%ux%u SSAA): GPU %.2f ms, PNG save %.2f ms -> %s\n",
                   tag.c_str(), cfg.width, cfg.height, clampedSsaa, clampedSsaa,

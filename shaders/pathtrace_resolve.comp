@@ -136,9 +136,9 @@ void main() {
             }
         }
         float sigmaL = sqrt(max(filtVar / max(vWeight, 1e-4), 1e-5));
-        float phiLuma = isSpec ? 1.8 : 3.2;
+        float phiLuma = isSpec ? 0.65 : 3.2;
         float cLuma = luma(cVal);
-        float depthScale = max(centerDepth * (isSpec ? 0.025 : 0.045), 0.30);
+        float depthScale = max(centerDepth * (isSpec ? 0.015 : 0.045), isSpec ? 0.18 : 0.30);
 
         vec3 sumCol = cVal;
         float sumVar = cVar;
@@ -168,10 +168,10 @@ void main() {
                 float dDiff = abs(centerDepth - nND.w) / depthScale;
                 float wDepth = exp(-dDiff * dDiff * 2.5);
 
-                // Variance-guided luminance edge-stopping (SVGF)
+                // Variance-guided luminance/color edge-stopping (SVGF)
                 vec4 nData = inBuf[nIdx];
-                float nLuma = luma(nData.rgb);
-                float wLuma = exp(-abs(cLuma - nLuma) / max(phiLuma * sigmaL + 0.015, 0.015));
+                float colorDist = isSpec ? length(cVal - nData.rgb) : abs(cLuma - luma(nData.rgb));
+                float wLuma = exp(-colorDist / max(phiLuma * sigmaL + (isSpec ? 0.008 : 0.015), 0.008));
 
                 float w = kKernel[abs(dx)] * ky * wNorm * wDepth * wLuma;
                 sumCol += nData.rgb * w;

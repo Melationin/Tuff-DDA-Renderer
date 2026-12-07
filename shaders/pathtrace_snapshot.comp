@@ -49,11 +49,23 @@ layout(set = 0, binding = 6) uniform sampler2DArray uBlockTex;
 layout(set = 0, binding = 7) uniform sampler2D uLightmap;
 layout(std430, set = 0, binding = 8) readonly buffer BrickLightBuf  { uint brickLights[]; };
 
+struct EmissiveLightGpu {
+    vec4 posScale; // xyz = grid-space voxel center, w = effective area * subsample weightScale
+    vec4 radCdf;   // rgb = linear emissive radiance, w = global power CDF in (0..1]
+};
+
+struct EmissiveCellGpu {
+    uint offset;
+    uint count;
+};
+
 // Path tracing progressive accumulation & G-buffer SSBOs (for current horizontal band)
 layout(std430, set = 0, binding = 9)  buffer AccumDiffIrradBuf { vec4 accumDiffIrrad[]; };
 layout(std430, set = 0, binding = 10) buffer AccumSpecEmissBuf { vec4 accumSpecEmiss[]; };
 layout(std430, set = 0, binding = 11) buffer GbufAlbedoBuf     { vec4 gbufAlbedo[]; };
 layout(std430, set = 0, binding = 12) buffer GbufNormDepthBuf  { vec4 gbufNormDepth[]; };
+layout(std430, set = 0, binding = 13) readonly buffer EmissiveLightBuf { EmissiveLightGpu emissiveLights[]; };
+layout(std430, set = 0, binding = 14) readonly buffer EmissiveCellBuf  { EmissiveCellGpu emissiveCells[]; };
 
 layout(push_constant) uniform PathTracePC {
     int minSecX;
@@ -758,6 +770,211 @@ float smithG1(float NdotV, float alpha) {
     return (2.0 * NdotV) / max(1e-6, denom);
 }
 
+// ---- Hybrid Local (3x3x3 Macro-Cell) + Global Power CDF Emissive RIS + Power-Heuristic MIS ----
+uint sampleGlobalEmissiveIdx(float u, uint lightCount) {
+    uint lo = 0u;
+    uint hi = lightCount - 1u;
+    for (int it = 0; it < 17; ++it) {
+        if (lo >= hi) break;
+        uint mid = (lo + hi) >> 1u;
+        if (emissiveLights[mid].radCdf.w < u) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+ivec3 posToMacroCell(vec3 gridPos, uvec4 macroInfo) {
+    ivec3 sec = ivec3(floor(gridPos * (1.0 / 16.0)));
+    ivec3 mc = sec >> int(macroInfo.w);
+    return clamp(mc, ivec3(0), ivec3(macroInfo.xyz) - ivec3(1));
+}
+
+void evalRisCandidate(uint lightIdx, vec3 shadePos, vec3 N, float localTotalF, float totalGlobalPower,
+                      ivec3 mc, uvec4 macroInfo, inout uint rng,
+                      inout float wSum, inout uint selIdx, inout vec3 selPos, inout float selPHat, inout float selQ) {
+    EmissiveLightGpu lt = emissiveLights[lightIdx];
+    vec3 jitter = (vec3(rand01(rng), rand01(rng), rand01(rng)) - vec3(0.5)) * 0.72;
+    vec3 lPos = lt.posScale.xyz + jitter;
+    vec3 toL = lPos - shadePos;
+    float d2Raw = dot(toL, toL);
+    if (d2Raw < 1e-4) return;
+    float dist = sqrt(d2Raw);
+    vec3 L = toL / dist;
+    float NdotL = dot(N, L);
+    if (NdotL <= 0.002) return;
+
+    float d2Eff = max(d2Raw, 0.55);
+    float lumaE = dot(lt.radCdf.rgb, vec3(0.299, 0.587, 0.114));
+    float G = lt.posScale.w * (NdotL / d2Eff);
+    float pHat = lumaE * G;
+    if (pHat <= 1e-7) return;
+
+    // Exact defensive mixture proposal probability q(i) = 0.75 * q_local(i) + 0.25 * q_global(i)
+    float qGlobal = (lumaE * lt.posScale.w) / max(totalGlobalPower, 1e-5);
+    float q = qGlobal;
+    if (localTotalF > 0.5) {
+        ivec3 lMc = posToMacroCell(lt.posScale.xyz, macroInfo);
+        bool inLocal = all(lessThanEqual(abs(lMc - mc), ivec3(1)));
+        q = (inLocal ? (0.75 / localTotalF) : 0.0) + 0.25 * qGlobal;
+    }
+    if (q <= 1e-10) return;
+
+    float w = pHat / q;
+    wSum += w;
+    if (rand01(rng) * wSum < w) {
+        selIdx = lightIdx;
+        selPos = lPos;
+        selPHat = pHat;
+        selQ = q;
+    }
+}
+
+void sampleEmissiveRIS(vec3 shadePos, vec3 N, vec3 gN, vec3 V, float NdotV,
+                       vec3 albedo, vec3 kd, vec3 F0, float alpha, float specProb,
+                       bool splitPrimaryDiffuse, bool routeToDiffIrrad, vec3 throughput, uint bounce,
+                       inout uint rng, out uint outLocalTotal, out ivec3 outMacroCell,
+                       inout vec3 pathDiffIrrad, inout vec3 pathSpecEmiss) {
+    uint lightCount = ubo.maxMeshletsPerBin.x;
+    float totalGlobalPower = uintBitsToFloat(ubo.maxMeshletsPerBin.y);
+    float subRatio = max(uintBitsToFloat(ubo.maxMeshletsPerBin.z), 1.0);
+    uvec4 macroInfo = ubo.maxDrawsPerPass;
+    outLocalTotal = 0u;
+    outMacroCell = ivec3(0);
+    if (lightCount == 0u || totalGlobalPower <= 1e-5) return;
+
+    ivec3 mc = posToMacroCell(shadePos, macroInfo);
+    outMacroCell = mc;
+    ivec3 mcMin = max(mc - ivec3(1), ivec3(0));
+    ivec3 mcMax = min(mc + ivec3(1), ivec3(macroInfo.xyz) - ivec3(1));
+
+    uint localTotal = 0u;
+    for (int cy = mcMin.y; cy <= mcMax.y; ++cy) {
+        for (int cz = mcMin.z; cz <= mcMax.z; ++cz) {
+            for (int cx = mcMin.x; cx <= mcMax.x; ++cx) {
+                uint cIdx = uint(cx) + uint(cz) * macroInfo.x + uint(cy) * macroInfo.x * macroInfo.z;
+                localTotal += emissiveCells[cIdx].count;
+            }
+        }
+    }
+    outLocalTotal = localTotal;
+    float localTotalF = float(localTotal);
+
+    float wSum = 0.0;
+    uint selIdx = 0u;
+    vec3 selPos = vec3(0.0);
+    float selPHat = 0.0;
+    float selQ = 0.0;
+
+    // Draw M = 8 candidates: 6 local (3x3x3 macro-cells) + 2 global CDF when local lights exist, else 8 global
+    const uint M = 8u;
+    if (localTotal > 0u) {
+        uint r0 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
+        uint r1 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
+        uint r2 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
+        uint r3 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
+        uint r4 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
+        uint r5 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
+        uint i0 = 0u, i1 = 0u, i2 = 0u, i3 = 0u, i4 = 0u, i5 = 0u;
+        uint prefix = 0u;
+        for (int cy = mcMin.y; cy <= mcMax.y; ++cy) {
+            for (int cz = mcMin.z; cz <= mcMax.z; ++cz) {
+                for (int cx = mcMin.x; cx <= mcMax.x; ++cx) {
+                    uint cIdx = uint(cx) + uint(cz) * macroInfo.x + uint(cy) * macroInfo.x * macroInfo.z;
+                    EmissiveCellGpu cell = emissiveCells[cIdx];
+                    if (cell.count == 0u) continue;
+                    uint endP = prefix + cell.count;
+                    if (r0 >= prefix && r0 < endP) i0 = cell.offset + (r0 - prefix);
+                    if (r1 >= prefix && r1 < endP) i1 = cell.offset + (r1 - prefix);
+                    if (r2 >= prefix && r2 < endP) i2 = cell.offset + (r2 - prefix);
+                    if (r3 >= prefix && r3 < endP) i3 = cell.offset + (r3 - prefix);
+                    if (r4 >= prefix && r4 < endP) i4 = cell.offset + (r4 - prefix);
+                    if (r5 >= prefix && r5 < endP) i5 = cell.offset + (r5 - prefix);
+                    prefix = endP;
+                }
+            }
+        }
+        evalRisCandidate(i0, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        evalRisCandidate(i1, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        evalRisCandidate(i2, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        evalRisCandidate(i3, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        evalRisCandidate(i4, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        evalRisCandidate(i5, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        for (int g = 0; g < 2; ++g) {
+            uint gi = sampleGlobalEmissiveIdx(rand01(rng), lightCount);
+            evalRisCandidate(gi, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        }
+    } else {
+        for (int g = 0; g < 8; ++g) {
+            uint gi = sampleGlobalEmissiveIdx(rand01(rng), lightCount);
+            evalRisCandidate(gi, shadePos, N, 0.0, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        }
+    }
+
+    if (wSum <= 1e-7 || selPHat <= 1e-7) return;
+
+    EmissiveLightGpu win = emissiveLights[selIdx];
+    vec3 shadowRo = shadePos + gN * 0.004;
+    vec3 toL = selPos - shadowRo;
+    float dist = length(toL);
+    if (dist <= 0.01) return;
+    vec3 L = toL / dist;
+    float NdotL = dot(N, L);
+    if (NdotL <= 0.002 || dot(gN, L) <= 0.0) return;
+
+    // Exact ray-AABB entry distance & Lambertian entry-face cosine -> zero self-occlusion, exact form factor!
+    vec3 bMin = floor(win.posScale.xyz);
+    vec3 bMax = bMin + vec3(1.0);
+    vec3 invL = 1.0 / mix(L, vec3(1e-7), lessThan(abs(L), vec3(1e-7)));
+    vec3 bt0 = (bMin - shadowRo) * invL;
+    vec3 bt1 = (bMax - shadowRo) * invL;
+    vec3 btSm = min(bt0, bt1);
+    float tBoxEnter = max(max(btSm.x, max(btSm.y, btSm.z)), 0.0);
+    float cosLight = abs(L.z);
+    if (tBoxEnter == btSm.x)      cosLight = abs(L.x);
+    else if (tBoxEnter == btSm.y) cosLight = abs(L.y);
+    cosLight = max(cosLight, 0.02);
+    float shadowDist = max(tBoxEnter - 0.004, 0.0);
+
+    vec3 vis = vec3(1.0);
+    if (shadowDist > 0.008) {
+        vis = traceShadowTransmittance(shadowRo, L, shadowDist);
+        if (vis.r + vis.g + vis.b <= 0.001) return;
+    }
+
+    // Power-heuristic MIS weight against diffuse BSDF (matches exact formula on BSDF emissive hits!)
+    float d2Eff = max(dist * dist, 0.55);
+    float pWorld = selQ / subRatio;
+    float pNeeH = 4.0 * pWorld * d2Eff;
+    float pBsdf = max(1.0 - specProb, 0.05) * (NdotL / kPi);
+    float wMis = (pNeeH * pNeeH) / max(pNeeH * pNeeH + pBsdf * pBsdf, 1e-10);
+
+    // Unbiased RIS irradiance with exact Lambertian light-face cosine: (E / luma(E)) * (wSum / M) * cosLight * vis * wMis
+    float lumaE = max(dot(win.radCdf.rgb, vec3(0.299, 0.587, 0.114)), 1e-5);
+    vec3 irrad = (win.radCdf.rgb / lumaE) * (wSum / float(M)) * cosLight * vis * wMis;
+    irrad = min(irrad, (bounce == 0u) ? vec3(20.0) : vec3(10.0));
+
+    // Evaluate Diffuse + GGX Specular BRDF
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+    vec3 Fh = fresnelSchlick(VdotH, F0);
+    float D = ggxD(NdotH, alpha);
+    float G = smithG1(NdotV, alpha) * smithG1(NdotL, alpha);
+    vec3 specBrdf = Fh * (D * G / max(4.0 * NdotV * NdotL, 1e-4));
+
+    if (splitPrimaryDiffuse) {
+        pathDiffIrrad += kd * (1.0 / kPi) * irrad;
+        pathSpecEmiss += min(specBrdf * irrad, vec3(8.0));
+    } else if (routeToDiffIrrad) {
+        pathDiffIrrad += throughput * (albedo * kd * (1.0 / kPi) + min(specBrdf, vec3(6.0))) * irrad;
+    } else {
+        pathSpecEmiss += throughput * (albedo * kd * (1.0 / kPi) + min(specBrdf, vec3(6.0))) * irrad;
+    }
+}
+
 void buildCameraRay(vec2 px, out vec3 ro, out vec3 rd) {
     vec2 ndc = (px / vec2(float(pc.width), float(pc.height))) * 2.0 - 1.0;
     vec3 camGrid = vec3(ubo.camSec.xyz - ivec3(pc.minSecX, pc.minSecY, pc.minSecZ)) * 16.0 + ubo.camFract.xyz;
@@ -809,7 +1026,12 @@ void main() {
         vec3 pathSpecEmiss = vec3(0.0);
         bool routeToDiffIrrad = false;
         bool prevWasSpecular = true;
+        bool prevDidRis = false;
+        float prevBsdfPdf = 1.0;
+        uint prevLocalTotal = 0u;
+        ivec3 prevMacroCell = ivec3(0);
         int transSteps = 0;
+        float totalTransDist = 0.0;
 
         for (uint bounce = 0u; bounce <= pc.maxBounces; ) {
             float maxD = (bounce == 0u) ? max(ubo.camFract.w, 4096.0) : 256.0;
@@ -844,14 +1066,34 @@ void main() {
             vec3 V = -rd;
             float NdotV = max(dot(N, V), 1e-4);
 
-            // Emissive contribution
+            // Emissive contribution (with Power-Heuristic MIS when previous diffuse bounce ran Emissive RIS)
             if (emission > 0.001) {
                 vec3 eCol = resolveEmissiveColor(emissTint, h.albedo) * emission;
+                float misW = 1.0;
+                uint emByte = h.pbrMat & 0xFFu;
+                uint lightCount = ubo.maxMeshletsPerBin.x;
+                if (prevDidRis && !prevWasSpecular && lightCount > 0u && emByte >= 20u) {
+                    float totalGlobalPower = uintBitsToFloat(ubo.maxMeshletsPerBin.y);
+                    float subRatio = max(uintBitsToFloat(ubo.maxMeshletsPerBin.z), 1.0);
+                    uvec4 macroInfo = ubo.maxDrawsPerPass;
+                    ivec3 hitMc = posToMacroCell(h.pos, macroInfo);
+                    bool inLocal = (prevLocalTotal > 0u) && all(lessThanEqual(abs(hitMc - prevMacroCell), ivec3(1)));
+                    float areaEst = (blocks[h.stateId].bakedQuadCount > 0u) ? 0.35 : 1.0;
+                    float lumaE = dot(eCol, vec3(0.299, 0.587, 0.114));
+                    float qGlobWorld = (lumaE * areaEst) / max(totalGlobalPower, 1e-5);
+                    float pWorld = (prevLocalTotal > 0u)
+                                       ? ((inLocal ? (0.75 / (float(prevLocalTotal) * subRatio)) : 0.0) + 0.25 * qGlobWorld)
+                                       : qGlobWorld;
+                    float d2Eff = max(h.t * h.t, 0.55);
+                    float pNeeH = 4.0 * pWorld * d2Eff;
+                    float pBsdf = max(prevBsdfPdf, 1e-5);
+                    misW = (pBsdf * pBsdf) / max(pNeeH * pNeeH + pBsdf * pBsdf, 1e-10);
+                }
                 if (bounce > 0u) eCol = min(eCol, vec3(18.0));
                 if (routeToDiffIrrad) {
-                    pathDiffIrrad += throughput * eCol;
+                    pathDiffIrrad += throughput * eCol * misW;
                 } else {
-                    pathSpecEmiss += throughput * eCol;
+                    pathSpecEmiss += throughput * eCol * misW;
                 }
             }
 
@@ -886,6 +1128,7 @@ void main() {
                     ro = h.pos + gN * 0.004;
                     rd = normalize(refl);
                     prevWasSpecular = true;
+                    prevDidRis = false;
                     ++bounce;
                 } else {
                     // Colored transmission through glass or water
@@ -896,7 +1139,9 @@ void main() {
                     }
                     ro = h.pos - gN * 0.005;
                     // Keep rd straight through thin Minecraft glass / calm water
+                    totalTransDist += h.t;
                     prevWasSpecular = true;
+                    prevDidRis = false;
                     ++transSteps;
                 }
                 continue;
@@ -920,6 +1165,14 @@ void main() {
                 } else if (gND.w == 0.0) {
                     // Metallic mirror surface: keep normal & depth for edge-aware specular denoise
                     gND = vec4(N, h.t);
+                }
+            } else if (bounce == 0u && transSteps > 0 && sampleIdx == 0u) {
+                // Behind glass/water: record the ACTUAL opaque surface's normal & total depth
+                // so specular/glass A-Trous respects building edges seen THROUGH glass!
+                if (emission > 0.5) {
+                    gND = vec4(0.0, 0.0, 0.0, -1.0);
+                } else {
+                    gND = vec4(N, totalTransDist + h.t);
                 }
             }
 
@@ -972,6 +1225,16 @@ void main() {
                 }
             }
 
+            // Next-Event Estimation #2: Hybrid Local (3x3x3 Macro-Cell) + Global Power CDF Emissive RIS + MIS
+            uint curLocalTotal = 0u;
+            ivec3 curMacroCell = ivec3(0);
+            bool didRisHere = (bounce <= 1u && ubo.maxMeshletsPerBin.x > 0u);
+            if (didRisHere) {
+                sampleEmissiveRIS(h.pos, N, gN, V, NdotV, h.albedo, kd, F0, alpha, specProb,
+                                  splitPrimaryDiffuse, routeToDiffIrrad, throughput, bounce,
+                                  rng, curLocalTotal, curMacroCell, pathDiffIrrad, pathSpecEmiss);
+            }
+
             if (bounce >= pc.maxBounces) break;
 
             // Choose Specular GGX vs Diffuse Cosine-Weighted bounce
@@ -992,6 +1255,7 @@ void main() {
                 ro = h.pos + gN * 0.004;
                 rd = normalize(L);
                 prevWasSpecular = (roughness < 0.25);
+                prevDidRis = false;
             } else {
                 vec3 L = sampleCosineHemisphere(N, rng);
                 if (dot(gN, L) <= 0.001) L = sampleCosineHemisphere(gN, rng);
@@ -1005,6 +1269,10 @@ void main() {
                 ro = h.pos + gN * 0.004;
                 rd = normalize(L);
                 prevWasSpecular = false;
+                prevDidRis = didRisHere;
+                prevBsdfPdf = max(1.0 - specProb, 0.05) * (max(dot(N, rd), 0.0) / kPi);
+                prevLocalTotal = curLocalTotal;
+                prevMacroCell = curMacroCell;
             }
 
             // Russian Roulette after bounce 2
