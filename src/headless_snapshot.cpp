@@ -1919,8 +1919,9 @@ struct AovDumpWriters {
 
             const float* a4 = srcAlb4 + i * 4u;
             float ar = a4[0], ag = a4[1], ab = a4[2];
-            if (a4[3] > 0.5f) {
-              const float invA = 1.0f / a4[3];
+            const float aCnt = std::abs(a4[3]);
+            if (aCnt > 0.5f) {
+              const float invA = 1.0f / aCnt;
               ar *= invA; ag *= invA; ab *= invA;
             }
             albOut[x * 4u + 0u] = linearToSrgbByte(ar);
@@ -1930,10 +1931,15 @@ struct AovDumpWriters {
 
             const float* n4 = srcNrm4 + i * 4u;
             const float depth = std::abs(n4[3]);
-            if (depth > 1e-4f) {
-              nrmOut[x * 4u + 0u] = static_cast<uint8_t>(std::clamp((n4[0] * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
-              nrmOut[x * 4u + 1u] = static_cast<uint8_t>(std::clamp((n4[1] * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
-              nrmOut[x * 4u + 2u] = static_cast<uint8_t>(std::clamp((n4[2] * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+            const float nLen2 = n4[0] * n4[0] + n4[1] * n4[1] + n4[2] * n4[2];
+            if (depth > 1e-4f && nLen2 > 1e-8f) {
+              const float invN = 1.0f / std::sqrt(nLen2);
+              const float nx = n4[0] * invN;
+              const float ny = n4[1] * invN;
+              const float nz = n4[2] * invN;
+              nrmOut[x * 4u + 0u] = static_cast<uint8_t>(std::clamp((nx * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+              nrmOut[x * 4u + 1u] = static_cast<uint8_t>(std::clamp((ny * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+              nrmOut[x * 4u + 2u] = static_cast<uint8_t>(std::clamp((nz * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
               const float invSpan = 1.0f / std::max(16.0f, depthFar - depthNear);
               const float visD = 1.0f - std::clamp((depth - depthNear) * invSpan, 0.0f, 0.92f);
               const uint8_t dByte = static_cast<uint8_t>(std::clamp(visD * 255.0f + 0.5f, 16.0f, 255.0f));
@@ -2428,8 +2434,9 @@ bool runHeadlessRaymarchSnapshots(
                 dstCol[i * 3u + 2u] = floatToHalf(c4[2]);
 
                 const float* a4 = srcAlb + i * 4u;
-                if (a4[3] > 0.5f) {
-                  const float invA = 1.0f / a4[3];
+                const float aCnt = std::abs(a4[3]);
+                if (aCnt > 0.5f) {
+                  const float invA = 1.0f / aCnt;
                   dstAlb[i * 3u + 0u] = floatToHalf(std::clamp(a4[0] * invA, 0.0f, 1.0f));
                   dstAlb[i * 3u + 1u] = floatToHalf(std::clamp(a4[1] * invA, 0.0f, 1.0f));
                   dstAlb[i * 3u + 2u] = floatToHalf(std::clamp(a4[2] * invA, 0.0f, 1.0f));
@@ -2440,9 +2447,17 @@ bool runHeadlessRaymarchSnapshots(
                 }
 
                 const float* n4 = srcNrm + i * 4u;
-                dstNrm[i * 3u + 0u] = floatToHalf(n4[0]);
-                dstNrm[i * 3u + 1u] = floatToHalf(n4[1]);
-                dstNrm[i * 3u + 2u] = floatToHalf(n4[2]);
+                const float nLen2 = n4[0] * n4[0] + n4[1] * n4[1] + n4[2] * n4[2];
+                if (nLen2 > 1e-8f) {
+                  const float invN = 1.0f / std::sqrt(nLen2);
+                  dstNrm[i * 3u + 0u] = floatToHalf(n4[0] * invN);
+                  dstNrm[i * 3u + 1u] = floatToHalf(n4[1] * invN);
+                  dstNrm[i * 3u + 2u] = floatToHalf(n4[2] * invN);
+                } else {
+                  dstNrm[i * 3u + 0u] = 0u;
+                  dstNrm[i * 3u + 1u] = 0u;
+                  dstNrm[i * 3u + 2u] = 0u;
+                }
               }
             });
           }

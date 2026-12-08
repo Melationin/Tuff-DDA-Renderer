@@ -1155,6 +1155,9 @@ void main() {
         ivec3 prevMacroCell = ivec3(0);
         int transSteps = 0;
         float totalTransDist = 0.0;
+        vec3 firstGlassNorm = vec3(0.0);
+        vec3 firstGlassAlb = vec3(0.0);
+        float firstGlassT = 0.0;
 
         for (uint bounce = 0u; bounce <= pc.maxBounces; ) {
             float maxD = (bounce == 0u) ? max(ubo.camFract.w, 4096.0) : ((bounce == 1u) ? 192.0 : 96.0);
@@ -1164,6 +1167,12 @@ void main() {
             SurfaceHit h;
             vec3 unusedTrans = vec3(1.0);
             if (!traceRay(ro, rd, maxD, lod, maxSec, false, unusedTrans, h)) {
+                if (bounce == 0u && transSteps > 0) {
+                    // Transmitted through glass directly into open sky -> accumulate glass normal & albedo
+                    gND.xyz += firstGlassNorm;
+                    if (gND.w == 0.0 || firstGlassT < abs(gND.w)) gND.w = firstGlassT;
+                    if (gAlb.a <= 0.0) { gAlb.rgb += firstGlassAlb; gAlb.a -= 1.0; }
+                }
                 vec3 skyRad = evalSky(rd, prevWasSpecular);
                 if (bounce > 0u) {
                     skyRad = min(skyRad, vec3(16.0));
@@ -1223,12 +1232,10 @@ void main() {
 
             // Glass / Water dielectric reflection & colored transmission
             if (h.isGlassOrTrans || matClass == 1u || matClass == 2u) {
-                if (bounce == 0u && transSteps == 0 && gND.w == 0.0) {
-                    // Store geometric normal & depth so specular/glass A-Trous respects block edges (gAlb.a stays 0!)
-                    gND = vec4(gN, h.t);
-                    if (gAlb.a < 0.5) {
-                        gAlb.rgb = clamp(h.albedo, vec3(0.0), vec3(1.0));
-                    }
+                if (bounce == 0u && transSteps == 0) {
+                    firstGlassNorm = gN;
+                    firstGlassAlb = clamp(h.albedo, vec3(0.0), vec3(1.0));
+                    firstGlassT = h.t;
                 }
                 float f0 = (matClass == 2u) ? 0.025 : 0.045;
                 float F = f0 + (1.0 - f0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
@@ -1249,6 +1256,13 @@ void main() {
                     }
                 }
                 if (rand01(rng) < F || transSteps >= 6) {
+                    if (bounce == 0u) {
+                        // Reflected off glass/water: accumulate glass normal & albedo
+                        gND.xyz += (transSteps == 0) ? gN : firstGlassNorm;
+                        float dG = (transSteps == 0) ? h.t : firstGlassT;
+                        if (gND.w == 0.0 || dG < abs(gND.w)) gND.w = dG;
+                        if (gAlb.a <= 0.0) { gAlb.rgb += firstGlassAlb; gAlb.a -= 1.0; }
+                    }
                     // Fresnel reflection
                     vec3 refl = reflect(rd, N);
                     if (dot(refl, gN) <= 0.0) refl = reflect(rd, gN);
@@ -1274,41 +1288,37 @@ void main() {
                 continue;
             }
 
-            // Record primary G-buffer for demodulated edge-preserving denoiser on first non-glass hit
+            // Record primary G-buffer (64-spp antialiased normal & albedo for OIDN / AOVs + SVGF!)
             bool splitPrimaryDiffuse = false;
             if (bounce == 0u && transSteps == 0) {
                 bool isEmissivePrim = (emission > 0.5);
                 bool isMirrorPrim = (metallic > 0.5);
+                gND.xyz += N;
                 if (!isEmissivePrim && !isMirrorPrim) {
+                    if (gAlb.a < 0.0) gAlb = vec4(0.0);
                     gAlb.rgb += h.albedo;
                     gAlb.a += 1.0;
-                    if (gND.w == 0.0) {
-                        gND = vec4(N, h.t);
-                    }
+                    if (gND.w == 0.0 || h.t < abs(gND.w)) gND.w = h.t;
                     splitPrimaryDiffuse = true;
-                } else if (isEmissivePrim && gND.w == 0.0) {
-                    // Direct emissive light source: negative actual distance (-h.t) protects SVGF while giving exact Depth AOV!
-                    gND = vec4(N, -h.t);
-                    if (gAlb.a < 0.5) {
-                        gAlb.rgb = clamp(h.albedo, vec3(0.0), vec3(1.0));
-                    }
-                } else if (gND.w == 0.0) {
-                    // Metallic mirror surface: keep normal, depth & albedo for edge-aware SVGF / OIDN
-                    gND = vec4(N, h.t);
-                    if (gAlb.a < 0.5) {
-                        gAlb.rgb = clamp(h.albedo, vec3(0.0), vec3(1.0));
-                    }
-                }
-            } else if (bounce == 0u && transSteps > 0 && (sampleIdx == 0u || (gND.w > 0.0 && gND.w <= totalTransDist + 0.01))) {
-                // Behind glass/water: record the ACTUAL opaque surface's normal, total depth & tinted albedo
-                // so both SVGF and OIDN reconstruct 100% razor-sharp buildings seen THROUGH glass!
-                if (emission > 0.5) {
-                    gND = vec4(N, -(totalTransDist + h.t));
+                } else if (isEmissivePrim) {
+                    // Direct emissive: negative actual distance (-h.t) protects SVGF while giving exact Depth AOV!
+                    if (gND.w == 0.0 || h.t < abs(gND.w)) gND.w = -h.t;
+                    if (gAlb.a <= 0.0) { gAlb.rgb += clamp(h.albedo, vec3(0.0), vec3(1.0)); gAlb.a -= 1.0; }
                 } else {
-                    gND = vec4(N, totalTransDist + h.t);
+                    // Metallic mirror surface
+                    if (gND.w == 0.0 || h.t < abs(gND.w)) gND.w = h.t;
+                    if (gAlb.a <= 0.0) { gAlb.rgb += clamp(h.albedo, vec3(0.0), vec3(1.0)); gAlb.a -= 1.0; }
                 }
-                if (gAlb.a < 0.5) {
-                    gAlb.rgb = clamp(throughput * h.albedo, vec3(0.0), vec3(1.0));
+            } else if (bounce == 0u && transSteps > 0) {
+                // Behind glass/water: accumulate ACTUAL opaque surface's normal, closest depth & tinted albedo across ALL spp!
+                gND.xyz += N;
+                float totD = totalTransDist + h.t;
+                if (gND.w == 0.0 || totD < abs(gND.w)) {
+                    gND.w = (emission > 0.5) ? -totD : totD;
+                }
+                if (gAlb.a <= 0.0) {
+                    gAlb.rgb += clamp(throughput * h.albedo, vec3(0.0), vec3(1.0));
+                    gAlb.a -= 1.0;
                 }
             }
 

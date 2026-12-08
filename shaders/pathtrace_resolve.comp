@@ -45,7 +45,8 @@ void main() {
 
     vec4 centerND = gbufNormDepth[idx];
     float centerDepth = centerND.w;
-    vec3 centerNorm = centerND.xyz;
+    float cN2 = dot(centerND.xyz, centerND.xyz);
+    vec3 centerNorm = (cN2 > 1e-8) ? (centerND.xyz * inversesqrt(cN2)) : vec3(0.0);
     bool isSpec = (pc.flags & 1u) != 0u;
 
     // ---- Mode 2: Normalize sums -> mean RGB + variance in .a + 3x3 same-normal firefly rejection ----
@@ -72,7 +73,9 @@ void main() {
                     uint nIdx = uint(ny) * pc.width + uint(nx);
                     vec4 nND = gbufNormDepth[nIdx];
                     if (nND.w <= 0.0) continue;
-                    if (dot(centerNorm, nND.xyz) < 0.90) continue;
+                    float nN2 = dot(nND.xyz, nND.xyz);
+                    vec3 nNorm = (nN2 > 1e-8) ? (nND.xyz * inversesqrt(nN2)) : vec3(0.0);
+                    if (dot(centerNorm, nNorm) < 0.90) continue;
                     if (abs(centerDepth - nND.w) > depthScale) continue;
                     vec3 nc = inBuf[nIdx].rgb * pc.invTotalSpp;
                     nbSum += nc;
@@ -160,7 +163,9 @@ void main() {
                 if (!isSpec && gbufAlbedo[nIdx].a <= 0.5) continue;
 
                 // Normal edge-stopping (blocks sharp 90-degree corners completely!)
-                float ndot = max(dot(centerNorm, nND.xyz), 0.0);
+                float nN2 = dot(nND.xyz, nND.xyz);
+                vec3 nNorm = (nN2 > 1e-8) ? (nND.xyz * inversesqrt(nN2)) : vec3(0.0);
+                float ndot = max(dot(centerNorm, nNorm), 0.0);
                 if (ndot < 0.88) continue;
                 float wNorm = pow(ndot, isSpec ? 128.0 : 64.0);
 
