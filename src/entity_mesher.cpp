@@ -1000,6 +1000,8 @@ struct GlyphMetric {
   float uvRect[4]{0.0f, 0.0f, 0.0f, 0.0f};
   float quadW = 8.0f;    // width in MC font pixels
   float quadH = 8.0f;    // height in MC font pixels
+  float yOffset = 0.0f;  // vertical alignment offset in MC font pixels (+ = up)
+  float outlinePx = 1.0f;// 1.0 for 8px ASCII, 0.5 for fine CJK/Unicode (exact vanilla UnihexProvider!)
   float advance = 4.0f;  // horizontal cursor advance in MC font pixels
   bool drawable = false;
 };
@@ -1053,12 +1055,16 @@ public:
 
       GlyphMetric gm{};
       gm.layer = asciiLayer_;
-      gm.uvRect[0] = static_cast<float>(x0) / static_cast<float>(kAtlasSize);
-      gm.uvRect[1] = static_cast<float>(y0) / static_cast<float>(kAtlasSize);
-      gm.uvRect[2] = 8.0f / static_cast<float>(kAtlasSize);
-      gm.uvRect[3] = 8.0f / static_cast<float>(kAtlasSize);
-      gm.quadW = 8.0f;
+      // Tight crop to glyph's actual width + 0.05 texel guard inset -> ZERO bleed from adjacent ascii.png cells!
+      const float usedW = (rightMost >= 0) ? static_cast<float>(rightMost + 1) : 1.0f;
+      gm.uvRect[0] = (static_cast<float>(x0) + 0.05f) / static_cast<float>(kAtlasSize);
+      gm.uvRect[1] = (static_cast<float>(y0) + 0.05f) / static_cast<float>(kAtlasSize);
+      gm.uvRect[2] = (usedW - 0.10f) / static_cast<float>(kAtlasSize);
+      gm.uvRect[3] = (8.0f - 0.10f) / static_cast<float>(kAtlasSize);
+      gm.quadW = usedW;
       gm.quadH = 8.0f;
+      gm.yOffset = 0.0f;
+      gm.outlinePx = 1.0f;
       gm.advance = (rightMost >= 0) ? static_cast<float>(rightMost + 2) : 4.0f;
       gm.drawable = (rightMost >= 0);
       cache_[cp] = gm;
@@ -1088,9 +1094,10 @@ private:
       bmi.bmiHeader.biCompression = BI_RGB;
       gdiBmp_ = CreateDIBSection(gdiDc_, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&gdiBits_), nullptr, 0);
       SelectObject(gdiDc_, gdiBmp_);
-      gdiFont_ = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             NONANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
+      // SimSun 12px uses Windows' hand-hinted pixel-art CJK bitmaps (zero dropped strokes, crisp Unifont look!)
+      gdiFont_ = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             GB2312_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             NONANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"SimSun");
       SelectObject(gdiDc_, gdiFont_);
       SetBkMode(gdiDc_, OPAQUE);
       SetBkColor(gdiDc_, RGB(0, 0, 0));
@@ -1106,17 +1113,19 @@ private:
 
     std::memset(gdiBits_, 0, 16u * 16u * 4u);
     const wchar_t wch = static_cast<wchar_t>(cp);
-    RECT rc{0, 0, 15, 15};
+    RECT rc{0, 0, 14, 14};
     ExtTextOutW(gdiDc_, 1, 1, ETO_OPAQUE | ETO_CLIPPED, &rc, &wch, 1, nullptr);
     GdiFlush();
 
-    int minX = 16, maxX = -1;
-    for (int y = 0; y < 15; ++y) {
-      for (int x = 0; x < 15; ++x) {
+    int minX = 16, maxX = -1, minY = 16, maxY = -1;
+    for (int y = 0; y < 14; ++y) {
+      for (int x = 0; x < 14; ++x) {
         const uint8_t lum = gdiBits_[(y * 16 + x) * 4 + 1];
         if (lum >= 128u) {
           minX = std::min(minX, x);
           maxX = std::max(maxX, x);
+          minY = std::min(minY, y);
+          maxY = std::max(maxY, y);
         }
       }
     }
@@ -1126,7 +1135,7 @@ private:
       return cache_.emplace(cp, gm).first->second;
     }
 
-    // Pack into 8x8 grid of 16x16 cells per 128x128 dynamic layer (leaving 1px transparent guard ring)
+    // Pack tightly into 8x8 grid of 16x16 cells per 128x128 dynamic layer (with clean transparent padding)
     if (uniSlot_ >= 64u || uniLayer_ == UINT32_MAX) {
       uniLayer_ = atlas_.allocateBlankLayer();
       uniSlot_ = 0u;
@@ -1138,26 +1147,31 @@ private:
     const uint32_t dstY0 = cellRow * 16u;
     uint8_t* dst = atlas_.layerPixels(uniLayer_);
 
-    for (uint32_t y = 0u; y < 15u; ++y) {
-      for (uint32_t x = 0u; x < 15u; ++x) {
-        const uint8_t lum = gdiBits_[(y * 16u + x) * 4u + 1u];
-        uint8_t* p = dst + (size_t(dstY0 + y) * kAtlasSize + (dstX0 + x)) * 4u;
+    const int gw = maxX - minX + 1;
+    const int gh = maxY - minY + 1;
+    for (int y = 0; y < gh; ++y) {
+      for (int x = 0; x < gw; ++x) {
+        const uint8_t lum = gdiBits_[((minY + y) * 16 + (minX + x)) * 4 + 1];
+        uint8_t* p = dst + (size_t(dstY0 + static_cast<uint32_t>(y)) * kAtlasSize + (dstX0 + static_cast<uint32_t>(x))) * 4u;
         if (lum >= 128u) {
           p[0] = 255u; p[1] = 255u; p[2] = 255u; p[3] = 255u;
-        } else {
-          p[0] = 0u; p[1] = 0u; p[2] = 0u; p[3] = 0u;
         }
       }
     }
 
+    // Map 12px SimSun bitmap to ~8px MC font height (aligned cleanly with ASCII 7px cap height!)
+    constexpr float kCjkScale = 7.6f / 12.0f;
     gm.layer = uniLayer_;
-    gm.uvRect[0] = static_cast<float>(dstX0) / static_cast<float>(kAtlasSize);
-    gm.uvRect[1] = static_cast<float>(dstY0) / static_cast<float>(kAtlasSize);
-    gm.uvRect[2] = 15.0f / static_cast<float>(kAtlasSize);
-    gm.uvRect[3] = 15.0f / static_cast<float>(kAtlasSize);
-    gm.quadW = 8.0f;
-    gm.quadH = 8.0f;
-    gm.advance = std::clamp(static_cast<float>(maxX - minX + 2) * 0.52f + 1.0f, 4.0f, 9.0f);
+    gm.uvRect[0] = (static_cast<float>(dstX0) + 0.05f) / static_cast<float>(kAtlasSize);
+    gm.uvRect[1] = (static_cast<float>(dstY0) + 0.05f) / static_cast<float>(kAtlasSize);
+    gm.uvRect[2] = (static_cast<float>(gw) - 0.10f) / static_cast<float>(kAtlasSize);
+    gm.uvRect[3] = (static_cast<float>(gh) - 0.10f) / static_cast<float>(kAtlasSize);
+    gm.quadW = static_cast<float>(gw) * kCjkScale;
+    gm.quadH = static_cast<float>(gh) * kCjkScale;
+    // Vertically center CJK glyph against ASCII's 7px cap height (y = 0..-7)
+    gm.yOffset = -(7.0f - gm.quadH) * 0.5f;
+    gm.outlinePx = 0.55f; // Crisp half-pixel outline matching vanilla UnihexProvider!
+    gm.advance = gm.quadW + 1.1f;
     gm.drawable = true;
     return cache_.emplace(cp, gm).first->second;
   }
@@ -2358,8 +2372,8 @@ EntityRenderScene buildEntityRenderScene(
                   {-1,  1}, {0,  1}, {1,  1},
               };
               for (int oi = 0; oi < 8; ++oi) {
-                const float gx = (curX + kOff[oi][0]) * kPxToBlock;
-                const float gy = (lineTopY + kOff[oi][1]) * kPxToBlock;
+                const float gx = (curX + kOff[oi][0] * gm.outlinePx) * kPxToBlock;
+                const float gy = (lineTopY + gm.yOffset + kOff[oi][1] * gm.outlinePx) * kPxToBlock;
                 const glm::mat4 m = faceMat *
                                     glm::translate(glm::mat4(1.0f), glm::vec3(gx, gy, -0.0012f)) *
                                     glm::scale(glm::mat4(1.0f), glm::vec3(gm.quadW * kPxToBlock, gm.quadH * kPxToBlock, 1.0f));
@@ -2368,7 +2382,7 @@ EntityRenderScene buildEntityRenderScene(
             }
 
             const float gx = curX * kPxToBlock;
-            const float gy = lineTopY * kPxToBlock;
+            const float gy = (lineTopY + gm.yOffset) * kPxToBlock;
             const glm::mat4 m = faceMat *
                                 glm::translate(glm::mat4(1.0f), glm::vec3(gx, gy, 0.0f)) *
                                 glm::scale(glm::mat4(1.0f), glm::vec3(gm.quadW * kPxToBlock, gm.quadH * kPxToBlock, 1.0f));

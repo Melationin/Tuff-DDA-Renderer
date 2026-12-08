@@ -1862,7 +1862,17 @@ uint16_t ModelBaker::internBlockState(
   bool simpleOccludes = false;
   bool hasAnyFace = false;
 
-  const json::Value* bsJson = loadBlockstateJson(shortName);
+  // All signs (*_sign, *_wall_sign, *_hanging_sign, *_wall_hanging_sign) are rendered by the
+  // hardware-instanced MDI entity mesher (unclipped [0..1.083] height, authentic 32x32 wood textures,
+  // smooth 22.5-deg rotation, and front/back Unicode text). Skip DDA JSON baking completely so DDA
+  // never double-renders or Z-fights with the instanced mesh (while preserving stateId in rmWorld).
+  const bool isMeshSignBlock =
+      shortName.ends_with("_wall_hanging_sign") ||
+      shortName.ends_with("_hanging_sign") ||
+      shortName.ends_with("_wall_sign") ||
+      shortName.ends_with("_sign");
+
+  const json::Value* bsJson = isMeshSignBlock ? nullptr : loadBlockstateJson(shortName);
   if (bsJson) {
     if (const json::Value* variants = bsJson->find("variants"); variants && variants->isObject()) {
       const json::Value* bestVar = nullptr;
