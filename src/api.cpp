@@ -108,21 +108,32 @@ void computeCameraBasis(const CameraPose& cam,
   uz = rx * fy - ry * fx;
 }
 
+struct FramingBox {
+  double x0, y0, z0;
+  double x1, y1, z1;
+};
+
 CameraPose framePerspectiveOnBounds(
+    const std::vector<FramingBox>& boxes,
     int32_t minX, int32_t minY, int32_t minZ,
     int32_t maxX, int32_t maxY, int32_t maxZ,
     float yawRad, float pitchRad, float fovDeg,
     uint32_t imgW, uint32_t imgH,
     double& outDist) {
-  const double x0 = static_cast<double>(minX);
-  const double y0 = static_cast<double>(minY);
-  const double z0 = static_cast<double>(minZ);
-  const double x1 = static_cast<double>(maxX) + 1.0;
-  const double y1 = static_cast<double>(maxY) + 1.0;
-  const double z1 = static_cast<double>(maxZ) + 1.0;
-  const double cx = 0.5 * (x0 + x1);
-  const double cy = 0.5 * (y0 + y1);
-  const double cz = 0.5 * (z0 + z1);
+  const double bx0 = static_cast<double>(minX);
+  const double by0 = static_cast<double>(minY);
+  const double bz0 = static_cast<double>(minZ);
+  const double bx1 = static_cast<double>(maxX) + 1.0;
+  const double by1 = static_cast<double>(maxY) + 1.0;
+  const double bz1 = static_cast<double>(maxZ) + 1.0;
+  const double cx = 0.5 * (bx0 + bx1);
+  const double cy = 0.5 * (by0 + by1);
+  const double cz = 0.5 * (bz0 + bz1);
+
+  std::vector<FramingBox> fallback;
+  const std::vector<FramingBox>& useBoxes = boxes.empty()
+      ? (fallback.push_back({bx0, by0, bz0, bx1, by1, bz1}), fallback)
+      : boxes;
 
   CameraPose cam{};
   cam.yaw = yawRad;
@@ -134,31 +145,32 @@ CameraPose framePerspectiveOnBounds(
 
   const double tanHalf = std::tan(static_cast<double>(fovDeg) * 0.5 * 0.01745329251994329577);
   const double aspect = static_cast<double>(std::max(1u, imgW)) / static_cast<double>(std::max(1u, imgH));
-  constexpr double kFillTarget = 0.94;
-
-  const double xs[2] = {x0, x1};
-  const double ys[2] = {y0, y1};
-  const double zs[2] = {z0, z1};
+  constexpr double kFillTarget = 0.965;
 
   double tx = cx, ty = cy, tz = cz;
-  double reqDist = 16.0;
-  for (int ix = 0; ix < 2; ++ix) {
-    for (int iy = 0; iy < 2; ++iy) {
-      for (int iz = 0; iz < 2; ++iz) {
-        const double dx = xs[ix] - cx;
-        const double dy = ys[iy] - cy;
-        const double dz = zs[iz] - cz;
-        const double pFwd = dx * fx + dy * fy + dz * fz;
-        const double pRight = std::abs(dx * rx + dy * ry + dz * rz);
-        const double pUp = std::abs(dx * ux + dy * uy + dz * uz);
-        reqDist = std::max(reqDist, 8.0 - pFwd);
-        reqDist = std::max(reqDist, pRight / (kFillTarget * aspect * tanHalf) - pFwd);
-        reqDist = std::max(reqDist, pUp / (kFillTarget * tanHalf) - pFwd);
+  double reqDist = 12.0;
+  for (const FramingBox& b : useBoxes) {
+    const double xs[2] = {b.x0, b.x1};
+    const double ys[2] = {b.y0, b.y1};
+    const double zs[2] = {b.z0, b.z1};
+    for (int ix = 0; ix < 2; ++ix) {
+      for (int iy = 0; iy < 2; ++iy) {
+        for (int iz = 0; iz < 2; ++iz) {
+          const double dx = xs[ix] - cx;
+          const double dy = ys[iy] - cy;
+          const double dz = zs[iz] - cz;
+          const double pFwd = dx * fx + dy * fy + dz * fz;
+          const double pRight = std::abs(dx * rx + dy * ry + dz * rz);
+          const double pUp = std::abs(dx * ux + dy * uy + dz * uz);
+          reqDist = std::max(reqDist, 6.0 - pFwd);
+          reqDist = std::max(reqDist, pRight / (kFillTarget * aspect * tanHalf) - pFwd);
+          reqDist = std::max(reqDist, pUp / (kFillTarget * tanHalf) - pFwd);
+        }
       }
     }
   }
 
-  for (int iter = 0; iter < 4; ++iter) {
+  for (int iter = 0; iter < 6; ++iter) {
     cam.x = tx - fx * reqDist;
     cam.y = ty - fy * reqDist;
     cam.z = tz - fz * reqDist;
@@ -166,22 +178,27 @@ CameraPose framePerspectiveOnBounds(
     double minNdcX = 1e9, maxNdcX = -1e9;
     double minNdcY = 1e9, maxNdcY = -1e9;
     double minCamZ = 1e9;
-    for (int ix = 0; ix < 2; ++ix) {
-      for (int iy = 0; iy < 2; ++iy) {
-        for (int iz = 0; iz < 2; ++iz) {
-          const double dx = xs[ix] - cam.x;
-          const double dy = ys[iy] - cam.y;
-          const double dz = zs[iz] - cam.z;
-          const double zCam = std::max(0.5, dx * fx + dy * fy + dz * fz);
-          const double xCam = dx * rx + dy * ry + dz * rz;
-          const double yCam = dx * ux + dy * uy + dz * uz;
-          const double nx = xCam / (zCam * aspect * tanHalf);
-          const double ny = yCam / (zCam * tanHalf);
-          minNdcX = std::min(minNdcX, nx);
-          maxNdcX = std::max(maxNdcX, nx);
-          minNdcY = std::min(minNdcY, ny);
-          maxNdcY = std::max(maxNdcY, ny);
-          minCamZ = std::min(minCamZ, zCam);
+    for (const FramingBox& b : useBoxes) {
+      const double xs[2] = {b.x0, b.x1};
+      const double ys[2] = {b.y0, b.y1};
+      const double zs[2] = {b.z0, b.z1};
+      for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+          for (int iz = 0; iz < 2; ++iz) {
+            const double dx = xs[ix] - cam.x;
+            const double dy = ys[iy] - cam.y;
+            const double dz = zs[iz] - cam.z;
+            const double zCam = std::max(0.5, dx * fx + dy * fy + dz * fz);
+            const double xCam = dx * rx + dy * ry + dz * rz;
+            const double yCam = dx * ux + dy * uy + dz * uz;
+            const double nx = xCam / (zCam * aspect * tanHalf);
+            const double ny = yCam / (zCam * tanHalf);
+            minNdcX = std::min(minNdcX, nx);
+            maxNdcX = std::max(maxNdcX, nx);
+            minNdcY = std::min(minNdcY, ny);
+            maxNdcY = std::max(maxNdcY, ny);
+            minCamZ = std::min(minCamZ, zCam);
+          }
         }
       }
     }
@@ -195,7 +212,7 @@ CameraPose framePerspectiveOnBounds(
     const double spanX = std::max(1e-4, 0.5 * (maxNdcX - minNdcX));
     const double spanY = std::max(1e-4, 0.5 * (maxNdcY - minNdcY));
     const double maxSpan = std::max(spanX, spanY);
-    reqDist = std::max(reqDist * (maxSpan / kFillTarget), reqDist - minCamZ + 8.0);
+    reqDist = std::max(reqDist * (maxSpan / kFillTarget), reqDist - minCamZ + 6.0);
   }
 
   cam.x = tx - fx * reqDist;
@@ -206,20 +223,26 @@ CameraPose framePerspectiveOnBounds(
 }
 
 CameraPose frameOrthoOnBounds(
+    const std::vector<FramingBox>& boxes,
     int32_t minX, int32_t minY, int32_t minZ,
     int32_t maxX, int32_t maxY, int32_t maxZ,
     float yawRad, float pitchRad,
     uint32_t imgW, uint32_t imgH,
     double& outDist, float& outHalfHeight, double& outMaxFwd) {
-  const double x0 = static_cast<double>(minX);
-  const double y0 = static_cast<double>(minY);
-  const double z0 = static_cast<double>(minZ);
-  const double x1 = static_cast<double>(maxX) + 1.0;
-  const double y1 = static_cast<double>(maxY) + 1.0;
-  const double z1 = static_cast<double>(maxZ) + 1.0;
-  const double cx = 0.5 * (x0 + x1);
-  const double cy = 0.5 * (y0 + y1);
-  const double cz = 0.5 * (z0 + z1);
+  const double bx0 = static_cast<double>(minX);
+  const double by0 = static_cast<double>(minY);
+  const double bz0 = static_cast<double>(minZ);
+  const double bx1 = static_cast<double>(maxX) + 1.0;
+  const double by1 = static_cast<double>(maxY) + 1.0;
+  const double bz1 = static_cast<double>(maxZ) + 1.0;
+  const double cx = 0.5 * (bx0 + bx1);
+  const double cy = 0.5 * (by0 + by1);
+  const double cz = 0.5 * (bz0 + bz1);
+
+  std::vector<FramingBox> fallback;
+  const std::vector<FramingBox>& useBoxes = boxes.empty()
+      ? (fallback.push_back({bx0, by0, bz0, bx1, by1, bz1}), fallback)
+      : boxes;
 
   CameraPose cam{};
   cam.yaw = yawRad;
@@ -230,35 +253,44 @@ CameraPose frameOrthoOnBounds(
   computeCameraBasis(cam, fx, fy, fz, rx, ry, rz, ux, uy, uz);
 
   const double aspect = static_cast<double>(std::max(1u, imgW)) / static_cast<double>(std::max(1u, imgH));
-  constexpr double kFillTarget = 0.94;
-  const double xs[2] = {x0, x1};
-  const double ys[2] = {y0, y1};
-  const double zs[2] = {z0, z1};
+  constexpr double kFillTarget = 0.965;
 
-  double maxRight = 0.0;
-  double maxUp = 0.0;
-  double minFwd = 1e18;
-  double maxFwd = -1e18;
-  for (int ix = 0; ix < 2; ++ix) {
-    for (int iy = 0; iy < 2; ++iy) {
-      for (int iz = 0; iz < 2; ++iz) {
-        const double dx = xs[ix] - cx;
-        const double dy = ys[iy] - cy;
-        const double dz = zs[iz] - cz;
-        const double pFwd = dx * fx + dy * fy + dz * fz;
-        maxRight = std::max(maxRight, std::abs(dx * rx + dy * ry + dz * rz));
-        maxUp = std::max(maxUp, std::abs(dx * ux + dy * uy + dz * uz));
-        minFwd = std::min(minFwd, pFwd);
-        maxFwd = std::max(maxFwd, pFwd);
+  double minRight = 1e18, maxRight = -1e18;
+  double minUp = 1e18, maxUp = -1e18;
+  double minFwd = 1e18, maxFwd = -1e18;
+  for (const FramingBox& b : useBoxes) {
+    const double xs[2] = {b.x0, b.x1};
+    const double ys[2] = {b.y0, b.y1};
+    const double zs[2] = {b.z0, b.z1};
+    for (int ix = 0; ix < 2; ++ix) {
+      for (int iy = 0; iy < 2; ++iy) {
+        for (int iz = 0; iz < 2; ++iz) {
+          const double dx = xs[ix] - cx;
+          const double dy = ys[iy] - cy;
+          const double dz = zs[iz] - cz;
+          const double pFwd = dx * fx + dy * fy + dz * fz;
+          const double pRight = dx * rx + dy * ry + dz * rz;
+          const double pUp = dx * ux + dy * uy + dz * uz;
+          minRight = std::min(minRight, pRight);
+          maxRight = std::max(maxRight, pRight);
+          minUp = std::min(minUp, pUp);
+          maxUp = std::max(maxUp, pUp);
+          minFwd = std::min(minFwd, pFwd);
+          maxFwd = std::max(maxFwd, pFwd);
+        }
       }
     }
   }
 
-  const double halfH = std::max(maxUp, maxRight / aspect) / kFillTarget;
+  const double midRight = 0.5 * (minRight + maxRight);
+  const double midUp = 0.5 * (minUp + maxUp);
+  const double halfRight = std::max(1e-4, 0.5 * (maxRight - minRight));
+  const double halfUp = std::max(1e-4, 0.5 * (maxUp - minUp));
+  const double halfH = std::max(halfUp, halfRight / aspect) / kFillTarget;
   const double dist = std::max(64.0, -minFwd + 64.0);
-  cam.x = cx - fx * dist;
-  cam.y = cy - fy * dist;
-  cam.z = cz - fz * dist;
+  cam.x = cx + rx * midRight + ux * midUp - fx * dist;
+  cam.y = cy + ry * midRight + uy * midUp - fy * dist;
+  cam.z = cz + rz * midRight + uz * midUp - fz * dist;
   outDist = dist;
   outHalfHeight = static_cast<float>(std::max(1.0, halfH));
   outMaxFwd = maxFwd;
@@ -671,12 +703,15 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
        static_cast<double>(rmData.brickVoxels.size()) * sizeof(uint32_t)) /
       (1024.0 * 1024.0);
 
-  // Tighten framing bounds to occupied 4x4x4 sub-bricks (eliminates empty air padding in .litematic)
+  // Tighten framing bounds to actual occupied surface 4x4x4 sub-bricks (eliminates both air padding
+  // and wasted empty-AABB-corner sky margins on irregular/L-shaped/flat-diamond builds!)
+  std::vector<FramingBox> framingBoxes;
   if (rmData.dimSecX > 0 && rmData.dimSecY > 0 && rmData.dimSecZ > 0) {
     int32_t tMinX = INT32_MAX, tMinY = INT32_MAX, tMinZ = INT32_MAX;
     int32_t tMaxX = INT32_MIN, tMaxY = INT32_MIN, tMaxZ = INT32_MIN;
     const uint32_t strideZ = rmData.dimSecX;
     const uint32_t strideY = rmData.dimSecX * rmData.dimSecZ;
+    framingBoxes.reserve(std::min<size_t>(rmData.brickCount + 1024u, 65536u));
     for (uint32_t syIdx = 0; syIdx < rmData.dimSecY; ++syIdx) {
       const int32_t secBaseY = (rmData.minSecY + static_cast<int32_t>(syIdx)) * 16;
       if (opts.sliceEnabled && (secBaseY + 15 < opts.sliceMinY || secBaseY > opts.sliceMaxY)) {
@@ -686,16 +721,16 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
         const int32_t secBaseZ = (rmData.minSecZ + static_cast<int32_t>(szIdx)) * 16;
         const size_t rowBase = static_cast<size_t>(syIdx) * strideY + static_cast<size_t>(szIdx) * strideZ;
         for (uint32_t sxIdx = 0; sxIdx < rmData.dimSecX; ++sxIdx) {
-          const int32_t cell = rmData.sectionGrid[rowBase + sxIdx];
+          const size_t gridIdx = rowBase + sxIdx;
+          const int32_t cell = rmData.sectionGrid[gridIdx];
           if (cell == 0) continue;
           const int32_t secBaseX = (rmData.minSecX + static_cast<int32_t>(sxIdx)) * 16;
+          int32_t sMinX = INT32_MAX, sMinY = INT32_MAX, sMinZ = INT32_MAX;
+          int32_t sMaxX = INT32_MIN, sMaxY = INT32_MIN, sMaxZ = INT32_MIN;
           if (cell < 0) {
-            tMinX = std::min(tMinX, secBaseX);
-            tMaxX = std::max(tMaxX, secBaseX + 15);
-            tMinY = std::min(tMinY, secBaseY);
-            tMaxY = std::max(tMaxY, secBaseY + 15);
-            tMinZ = std::min(tMinZ, secBaseZ);
-            tMaxZ = std::max(tMaxZ, secBaseZ + 15);
+            sMinX = secBaseX; sMaxX = secBaseX + 15;
+            sMinY = secBaseY; sMaxY = secBaseY + 15;
+            sMinZ = secBaseZ; sMaxZ = secBaseZ + 15;
           } else {
             const uint32_t brickIdx = static_cast<uint32_t>(cell - 1);
             uint64_t mask = ~0ULL;
@@ -709,13 +744,40 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
               const int32_t bx = static_cast<int32_t>(bit & 3u);
               const int32_t bz = static_cast<int32_t>((bit >> 2u) & 3u);
               const int32_t by = static_cast<int32_t>(bit >> 4u);
-              tMinX = std::min(tMinX, secBaseX + bx * 4);
-              tMaxX = std::max(tMaxX, secBaseX + bx * 4 + 3);
-              tMinY = std::min(tMinY, secBaseY + by * 4);
-              tMaxY = std::max(tMaxY, secBaseY + by * 4 + 3);
-              tMinZ = std::min(tMinZ, secBaseZ + bz * 4);
-              tMaxZ = std::max(tMaxZ, secBaseZ + bz * 4 + 3);
+              sMinX = std::min(sMinX, secBaseX + bx * 4);
+              sMaxX = std::max(sMaxX, secBaseX + bx * 4 + 3);
+              sMinY = std::min(sMinY, secBaseY + by * 4);
+              sMaxY = std::max(sMaxY, secBaseY + by * 4 + 3);
+              sMinZ = std::min(sMinZ, secBaseZ + bz * 4);
+              sMaxZ = std::max(sMaxZ, secBaseZ + bz * 4 + 3);
             }
+          }
+          if (sMinX > sMaxX) continue;
+          if (opts.sliceEnabled) {
+            sMinY = std::max(sMinY, opts.sliceMinY);
+            sMaxY = std::min(sMaxY, opts.sliceMaxY);
+            if (sMinY > sMaxY) continue;
+          }
+          tMinX = std::min(tMinX, sMinX); tMaxX = std::max(tMaxX, sMaxX);
+          tMinY = std::min(tMinY, sMinY); tMaxY = std::max(tMaxY, sMaxY);
+          tMinZ = std::min(tMinZ, sMinZ); tMaxZ = std::max(tMaxZ, sMaxZ);
+
+          // Skip strictly interior sections enclosed on all 6 faces by solid uniform sections
+          const bool enclosed =
+              (sxIdx > 0u && sxIdx + 1u < rmData.dimSecX &&
+               syIdx > 0u && syIdx + 1u < rmData.dimSecY &&
+               szIdx > 0u && szIdx + 1u < rmData.dimSecZ &&
+               rmData.sectionGrid[gridIdx - 1u] < 0 &&
+               rmData.sectionGrid[gridIdx + 1u] < 0 &&
+               rmData.sectionGrid[gridIdx - strideZ] < 0 &&
+               rmData.sectionGrid[gridIdx + strideZ] < 0 &&
+               rmData.sectionGrid[gridIdx - strideY] < 0 &&
+               rmData.sectionGrid[gridIdx + strideY] < 0);
+          if (!enclosed) {
+            framingBoxes.push_back({
+                static_cast<double>(sMinX), static_cast<double>(sMinY), static_cast<double>(sMinZ),
+                static_cast<double>(sMaxX) + 1.0, static_cast<double>(sMaxY) + 1.0, static_cast<double>(sMaxZ) + 1.0
+            });
           }
         }
       }
@@ -775,12 +837,12 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
       sv.orthographic = opts.orthographic;
       if (opts.orthographic) {
         double maxFwd = 0.0;
-        sv.camera = frameOrthoOnBounds(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
+        sv.camera = frameOrthoOnBounds(framingBoxes, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
                                        cs.yawDeg * kDegToRad, pitchRad, snapW, snapH,
                                        dist, sv.orthoHalfHeight, maxFwd);
         sv.renderDistanceBlocks = static_cast<float>(std::max(2048.0, dist + std::max(0.0, maxFwd) + 256.0));
       } else {
-        sv.camera = framePerspectiveOnBounds(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
+        sv.camera = framePerspectiveOnBounds(framingBoxes, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
                                              cs.yawDeg * kDegToRad, pitchRad, sv.fovDeg, snapW, snapH, dist);
         sv.renderDistanceBlocks = static_cast<float>(std::max(2048.0, dist + diag * 3.5 + 512.0));
       }
@@ -808,19 +870,19 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
       sv.renderDistanceBlocks = static_cast<float>(std::max(2048.0, diag * 3.5 + 512.0));
       if (opts.orthographic) {
         double dummyDist = 0.0, dummyFwd = 0.0;
-        (void)frameOrthoOnBounds(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
+        (void)frameOrthoOnBounds(framingBoxes, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
                                  sv.camera.yaw, sv.camera.pitch, snapW, snapH,
                                  dummyDist, sv.orthoHalfHeight, dummyFwd);
       }
     } else if (opts.orthographic) {
       double dist = 0.0, maxFwd = 0.0;
-      sv.camera = frameOrthoOnBounds(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
+      sv.camera = frameOrthoOnBounds(framingBoxes, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
                                      opts.yawDeg * kDegToRad, pitchRad, snapW, snapH,
                                      dist, sv.orthoHalfHeight, maxFwd);
       sv.renderDistanceBlocks = static_cast<float>(std::max(2048.0, dist + std::max(0.0, maxFwd) + 256.0));
     } else {
       double dist = 0.0;
-      sv.camera = framePerspectiveOnBounds(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
+      sv.camera = framePerspectiveOnBounds(framingBoxes, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
                                            opts.yawDeg * kDegToRad, pitchRad, sv.fovDeg, snapW, snapH, dist);
       sv.renderDistanceBlocks = static_cast<float>(std::max(2048.0, dist + diag * 3.5 + 512.0));
     }
