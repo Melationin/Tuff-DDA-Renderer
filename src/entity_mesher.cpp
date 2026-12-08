@@ -139,23 +139,14 @@ public:
       rgbaLayers_.resize(size_t(layerCount_) * kAtlasSize * kAtlasSize * 4u, 0u);
       uint8_t* dst = rgbaLayers_.data() + layerOffset;
 
+      const bool isFontSheet = (jarEntryPath.find("/font/") != std::string::npos);
+      uint32_t placedW = w;
+      uint32_t placedH = h;
       if (w <= kAtlasSize && h <= kAtlasSize) {
         for (uint32_t y = 0; y < h; ++y) {
           std::memcpy(dst + size_t(y) * kAtlasSize * 4u,
                       rgba.data() + size_t(y) * w * 4u,
                       size_t(w) * 4u);
-        }
-        // Duplicate rightmost column & bottom row by 1px to avoid any edge clamping artifacts
-        if (w < kAtlasSize) {
-          for (uint32_t y = 0; y < h; ++y) {
-            std::memcpy(dst + (size_t(y) * kAtlasSize + w) * 4u,
-                        dst + (size_t(y) * kAtlasSize + (w - 1u)) * 4u, 4u);
-          }
-        }
-        if (h < kAtlasSize) {
-          std::memcpy(dst + size_t(h) * kAtlasSize * 4u,
-                      dst + size_t(h - 1u) * kAtlasSize * 4u,
-                      size_t(std::min(w + 1u, kAtlasSize)) * 4u);
         }
         slice.layer = layerIdx;
         slice.uvRect[0] = 0.0f;
@@ -167,12 +158,12 @@ public:
         slice.valid = true;
       } else {
         // Nearest-neighbor downsample into kAtlasSize x kAtlasSize
-        const uint32_t dstW = std::min(w, kAtlasSize);
-        const uint32_t dstH = std::min(h, kAtlasSize);
-        for (uint32_t y = 0; y < dstH; ++y) {
-          const uint32_t sy = (y * h) / dstH;
-          for (uint32_t x = 0; x < dstW; ++x) {
-            const uint32_t sx = (x * w) / dstW;
+        placedW = std::min(w, kAtlasSize);
+        placedH = std::min(h, kAtlasSize);
+        for (uint32_t y = 0; y < placedH; ++y) {
+          const uint32_t sy = (y * h) / placedH;
+          for (uint32_t x = 0; x < placedW; ++x) {
+            const uint32_t sx = (x * w) / placedW;
             std::memcpy(dst + (size_t(y) * kAtlasSize + x) * 4u,
                         rgba.data() + (size_t(sy) * w + sx) * 4u, 4u);
           }
@@ -180,11 +171,65 @@ public:
         slice.layer = layerIdx;
         slice.uvRect[0] = 0.0f;
         slice.uvRect[1] = 0.0f;
-        slice.uvRect[2] = static_cast<float>(dstW) / static_cast<float>(kAtlasSize);
-        slice.uvRect[3] = static_cast<float>(dstH) / static_cast<float>(kAtlasSize);
-        slice.origW = dstW;
-        slice.origH = dstH;
+        slice.uvRect[2] = static_cast<float>(placedW) / static_cast<float>(kAtlasSize);
+        slice.uvRect[3] = static_cast<float>(placedH) / static_cast<float>(kAtlasSize);
+        slice.origW = placedW;
+        slice.origH = placedH;
         slice.valid = true;
+      }
+      if (!isFontSheet && placedW > 0u && placedH > 0u) {
+        // 2-pass color alpha-bleed inside [0..placedW, 0..placedH] prevents dark bilinear fringes on cutout edges!
+        std::vector<uint8_t> tmp(size_t(placedW) * placedH * 4u);
+        for (int pass = 0; pass < 2; ++pass) {
+          for (uint32_t y = 0; y < placedH; ++y) {
+            for (uint32_t x = 0; x < placedW; ++x) {
+              const uint8_t* sp = dst + (size_t(y) * kAtlasSize + x) * 4u;
+              uint8_t* tp = tmp.data() + (size_t(y) * placedW + x) * 4u;
+              if (sp[3] > 0u) {
+                tp[0] = sp[0]; tp[1] = sp[1]; tp[2] = sp[2]; tp[3] = sp[3];
+                continue;
+              }
+              uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+              for (int dy = -1; dy <= 1; ++dy) {
+                const int ny = static_cast<int>(y) + dy;
+                if (ny < 0 || ny >= static_cast<int>(placedH)) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                  const int nx = static_cast<int>(x) + dx;
+                  if (nx < 0 || nx >= static_cast<int>(placedW)) continue;
+                  const uint8_t* np = dst + (size_t(ny) * kAtlasSize + static_cast<uint32_t>(nx)) * 4u;
+                  if (np[3] > 0u || (pass > 0 && (np[0] | np[1] | np[2]) != 0u)) {
+                    sr += np[0]; sg += np[1]; sb += np[2]; ++cnt;
+                  }
+                }
+              }
+              if (cnt > 0u) {
+                tp[0] = static_cast<uint8_t>(sr / cnt);
+                tp[1] = static_cast<uint8_t>(sg / cnt);
+                tp[2] = static_cast<uint8_t>(sb / cnt);
+              } else {
+                tp[0] = sp[0]; tp[1] = sp[1]; tp[2] = sp[2];
+              }
+              tp[3] = 0u;
+            }
+          }
+          for (uint32_t y = 0; y < placedH; ++y) {
+            std::memcpy(dst + size_t(y) * kAtlasSize * 4u,
+                        tmp.data() + size_t(y) * placedW * 4u,
+                        size_t(placedW) * 4u);
+          }
+        }
+        // Clamp-extend edge pixels across unused 128x128 padding so mip levels 1..4 NEVER bleed transparent black!
+        for (uint32_t y = 0; y < placedH; ++y) {
+          const uint8_t* edgePx = dst + (size_t(y) * kAtlasSize + (placedW - 1u)) * 4u;
+          for (uint32_t x = placedW; x < kAtlasSize; ++x) {
+            std::memcpy(dst + (size_t(y) * kAtlasSize + x) * 4u, edgePx, 4u);
+          }
+        }
+        for (uint32_t y = placedH; y < kAtlasSize; ++y) {
+          std::memcpy(dst + size_t(y) * kAtlasSize * 4u,
+                      dst + size_t(placedH - 1u) * kAtlasSize * 4u,
+                      size_t(kAtlasSize) * 4u);
+        }
       }
       // Cache raw 16x16 item pixel alpha for crisp 3D extrusion
       if (w <= 32 && h <= 32 && jarEntryPath.find("/item/") != std::string::npos) {
@@ -238,10 +283,19 @@ public:
     return out;
   }
 
-  // Allocate a blank transparent 128x128 layer for dynamic glyph packing and return its layer index.
+  // Allocate a blank white-transparent (255,255,255,0) 128x128 layer for dynamic glyph packing
+  // so bilinear filtering & Alpha-to-Coverage produce zero dark fringes around colored sign text!
   uint32_t allocateBlankLayer() {
     const uint32_t layerIdx = layerCount_++;
+    const size_t base = size_t(layerIdx) * kAtlasSize * kAtlasSize * 4u;
     rgbaLayers_.resize(size_t(layerCount_) * kAtlasSize * kAtlasSize * 4u, 0u);
+    uint8_t* p = rgbaLayers_.data() + base;
+    for (size_t i = 0; i < size_t(kAtlasSize) * kAtlasSize; ++i) {
+      p[i * 4u + 0u] = 255u;
+      p[i * 4u + 1u] = 255u;
+      p[i * 4u + 2u] = 255u;
+      p[i * 4u + 3u] = 0u;
+    }
     return layerIdx;
   }
 
@@ -1022,7 +1076,16 @@ public:
     asciiReady_ = true;
     const TexSlice asciiSlice = atlas_.loadFromJar("assets/minecraft/textures/font/ascii.png", 255, 255, 255);
     asciiLayer_ = asciiSlice.layer;
-    const uint8_t* px = atlas_.layerPixels(asciiLayer_);
+    uint8_t* pxMut = atlas_.layerPixels(asciiLayer_);
+    // Set transparent texels in ascii.png to (255,255,255,0) for clean halo-free bilinear/A2C sign text
+    for (size_t i = 0; i < size_t(kAtlasSize) * kAtlasSize; ++i) {
+      if (pxMut[i * 4u + 3u] == 0u) {
+        pxMut[i * 4u + 0u] = 255u;
+        pxMut[i * 4u + 1u] = 255u;
+        pxMut[i * 4u + 2u] = 255u;
+      }
+    }
+    const uint8_t* px = pxMut;
 
     // Space (32) = 4 font px advance, not drawn
     GlyphMetric sp{};

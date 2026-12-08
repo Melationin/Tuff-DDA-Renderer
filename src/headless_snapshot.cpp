@@ -1733,16 +1733,34 @@ struct HeadlessCtx {
       return false;
     }
 
-    // 2. Upload crisp 1:1 entity texture array
+    // 2. Upload entity texture array with 5-level alpha-weighted mipmaps + 16x anisotropic trilinear sampler
+    VkPhysicalDeviceProperties devProps{};
+    vkGetPhysicalDeviceProperties(physicalDevice, &devProps);
+    VkPhysicalDeviceFeatures2 availFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &availFeat);
+
+    const VkSampleCountFlags msaaMask =
+        devProps.limits.framebufferColorSampleCounts & devProps.limits.framebufferDepthSampleCounts;
+    const VkSampleCountFlagBits entityMsaaSamples =
+        ((msaaMask & VK_SAMPLE_COUNT_8_BIT) != 0u) ? VK_SAMPLE_COUNT_8_BIT : VK_SAMPLE_COUNT_4_BIT;
+
     const uint32_t texW = std::max(1u, scene.texAtlas.width);
     const uint32_t texH = std::max(1u, scene.texAtlas.height);
     const uint32_t layers = std::max(1u, scene.texAtlas.layerCount);
+    uint32_t mipLevels = 1u;
+    {
+      uint32_t d = std::min(texW, texH);
+      while (d > 8u && mipLevels < 5u) {
+        d >>= 1u;
+        ++mipLevels;
+      }
+    }
     {
       VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
       ici.imageType = VK_IMAGE_TYPE_2D;
       ici.format = VK_FORMAT_R8G8B8A8_UNORM;
       ici.extent = {texW, texH, 1};
-      ici.mipLevels = 1;
+      ici.mipLevels = mipLevels;
       ici.arrayLayers = layers;
       ici.samples = VK_SAMPLE_COUNT_1_BIT;
       ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1760,7 +1778,7 @@ struct HeadlessCtx {
       ivci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
       ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
       ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      ivci.subresourceRange.levelCount = 1;
+      ivci.subresourceRange.levelCount = mipLevels;
       ivci.subresourceRange.layerCount = layers;
       res = vkCreateImageView(device, &ivci, nullptr, &entityTexImage.view);
       if (res != VK_SUCCESS) {
@@ -1768,17 +1786,73 @@ struct HeadlessCtx {
         return false;
       }
 
-      const VkDeviceSize totalBytes = VkDeviceSize(texW) * texH * 4ull * layers;
+      // Build alpha-weighted mip chain on CPU (mip 0..mipLevels-1) so distant entities never shimmer or darken!
+      std::vector<std::vector<uint8_t>> mipData(mipLevels);
+      const size_t mip0Bytes = size_t(texW) * texH * 4u * layers;
+      mipData[0].resize(mip0Bytes, 0xFFu);
+      if (scene.texAtlas.rgbaLayers.size() >= mip0Bytes) {
+        std::memcpy(mipData[0].data(), scene.texAtlas.rgbaLayers.data(), mip0Bytes);
+      }
+      VkDeviceSize totalBytes = mip0Bytes;
+      uint32_t prevW = texW, prevH = texH;
+      for (uint32_t m = 1u; m < mipLevels; ++m) {
+        const uint32_t mw = std::max(1u, prevW >> 1u);
+        const uint32_t mh = std::max(1u, prevH >> 1u);
+        mipData[m].resize(size_t(mw) * mh * 4u * layers);
+        totalBytes += mipData[m].size();
+        for (uint32_t lay = 0u; lay < layers; ++lay) {
+          const uint8_t* src = mipData[m - 1u].data() + size_t(lay) * prevW * prevH * 4u;
+          uint8_t* dst = mipData[m].data() + size_t(lay) * mw * mh * 4u;
+          for (uint32_t y = 0u; y < mh; ++y) {
+            for (uint32_t x = 0u; x < mw; ++x) {
+              uint32_t sr = 0, sg = 0, sb = 0, sa = 0, wSum = 0;
+              for (uint32_t oy = 0u; oy < 2u; ++oy) {
+                const uint32_t sy = std::min(prevH - 1u, y * 2u + oy);
+                for (uint32_t ox = 0u; ox < 2u; ++ox) {
+                  const uint32_t sx = std::min(prevW - 1u, x * 2u + ox);
+                  const uint8_t* p = src + (size_t(sy) * prevW + sx) * 4u;
+                  const uint32_t a = p[3];
+                  const uint32_t w = (a > 0u) ? a : 1u;
+                  sr += p[0] * w;
+                  sg += p[1] * w;
+                  sb += p[2] * w;
+                  sa += a;
+                  wSum += w;
+                }
+              }
+              uint8_t* dp = dst + (size_t(y) * mw + x) * 4u;
+              dp[0] = static_cast<uint8_t>((sr + wSum / 2u) / wSum);
+              dp[1] = static_cast<uint8_t>((sg + wSum / 2u) / wSum);
+              dp[2] = static_cast<uint8_t>((sb + wSum / 2u) / wSum);
+              dp[3] = static_cast<uint8_t>((sa + 2u) / 4u);
+            }
+          }
+        }
+        prevW = mw;
+        prevH = mh;
+      }
+
       AllocatedBuffer staging{};
       if (!createBuffer(totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO,
                         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
                         staging, error)) {
         return false;
       }
-      if (scene.texAtlas.rgbaLayers.size() >= totalBytes) {
-        std::memcpy(staging.info.pMappedData, scene.texAtlas.rgbaLayers.data(), static_cast<size_t>(totalBytes));
-      } else {
-        std::memset(staging.info.pMappedData, 0xFF, static_cast<size_t>(totalBytes));
+      auto* mapped = static_cast<uint8_t*>(staging.info.pMappedData);
+      std::vector<VkBufferImageCopy> copies(mipLevels);
+      VkDeviceSize off = 0;
+      for (uint32_t m = 0u; m < mipLevels; ++m) {
+        const uint32_t mw = std::max(1u, texW >> m);
+        const uint32_t mh = std::max(1u, texH >> m);
+        std::memcpy(mapped + off, mipData[m].data(), mipData[m].size());
+        VkBufferImageCopy cpy{};
+        cpy.bufferOffset = off;
+        cpy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        cpy.imageSubresource.mipLevel = m;
+        cpy.imageSubresource.layerCount = layers;
+        cpy.imageExtent = {mw, mh, 1};
+        copies[m] = cpy;
+        off += mipData[m].size();
       }
       vmaFlushAllocation(allocator, staging.allocation, 0, totalBytes);
 
@@ -1790,29 +1864,32 @@ struct HeadlessCtx {
                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                       VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                      1, layers);
-      VkBufferImageCopy cpy{};
-      cpy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      cpy.imageSubresource.layerCount = layers;
-      cpy.imageExtent = {texW, texH, 1};
+                      mipLevels, layers);
       vkCmdCopyBufferToImage(cmd, staging.buffer, entityTexImage.image,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy);
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             static_cast<uint32_t>(copies.size()), copies.data());
       cmdImageBarrier(cmd, entityTexImage.image,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                      1, layers);
+                      mipLevels, layers);
       const bool ok = submitAndWait(error);
       vmaDestroyBuffer(allocator, staging.buffer, staging.allocation);
       if (!ok) return false;
 
       VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-      sci.magFilter = VK_FILTER_NEAREST;
-      sci.minFilter = VK_FILTER_NEAREST;
-      sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      sci.magFilter = VK_FILTER_LINEAR;
+      sci.minFilter = VK_FILTER_LINEAR;
+      sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
       sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
       sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
       sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      sci.anisotropyEnable = availFeat.features.samplerAnisotropy;
+      sci.maxAnisotropy = availFeat.features.samplerAnisotropy
+                              ? std::min(16.0f, devProps.limits.maxSamplerAnisotropy)
+                              : 1.0f;
+      sci.minLod = 0.0f;
+      sci.maxLod = static_cast<float>(mipLevels - 1u);
       res = vkCreateSampler(device, &sci, nullptr, &entityTexSampler);
       if (res != VK_SUCCESS) {
         error = "vkCreateSampler(entityTex) failed: " + vkResultStr(res);
@@ -1855,9 +1932,9 @@ struct HeadlessCtx {
       return true;
     };
 
-    if (!createAttachment(VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_4_BIT,
+    if (!createAttachment(VK_FORMAT_R8G8B8A8_SRGB, entityMsaaSamples,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, entityColorMsaa) ||
-        !createAttachment(VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
+        !createAttachment(VK_FORMAT_D32_SFLOAT, entityMsaaSamples,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, entityDepthMsaa) ||
         !createAttachment(VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_1_BIT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -1924,7 +2001,7 @@ struct HeadlessCtx {
       rs.cullMode = VK_CULL_MODE_NONE;
       rs.lineWidth = 1.0f;
       VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-      ms.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
+      ms.rasterizationSamples = entityMsaaSamples;
       VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
       ds.depthTestEnable = VK_TRUE;
       ds.depthWriteEnable = VK_TRUE;
@@ -2030,7 +2107,8 @@ struct HeadlessCtx {
       rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
       rs.lineWidth = 1.0f;
       VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-      ms.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
+      ms.rasterizationSamples = entityMsaaSamples;
+      ms.alphaToCoverageEnable = VK_TRUE;
       VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
       ds.depthTestEnable = VK_TRUE;
       ds.depthWriteEnable = VK_TRUE;
@@ -2105,7 +2183,7 @@ struct HeadlessCtx {
     const VkDescriptorBufferInfo depInfo{entityDepthBuffer.buffer, 0, entityDepthBuffer.size};
     const VkDescriptorBufferInfo instInfo{entityInstanceBuffer.buffer, 0, entityInstanceBuffer.size};
     const VkDescriptorImageInfo entTexInfo{entityTexSampler, entityTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo blkTexInfo{blockTexSampler, blockTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo blkTexInfo{ddaBlockTexSampler, blockTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo lmInfo{lightmapSampler, lightmapImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
     const VkWriteDescriptorSet writes[8] = {
@@ -2763,8 +2841,8 @@ bool runHeadlessRaymarchSnapshots(
     const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (420ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
     maxBandRows = std::clamp(capByVram, 64u, 540u);
   } else if (enableEntityPass) {
-    // Keep 4x MSAA Color+Depth + Resolve + DepthTrans SSBO <= ~180 MB VRAM at any resolution (4K/16K/32K)!
-    const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 56ull;
+    // Keep 8x MSAA Color+Depth + Resolve + DepthTrans SSBO <= ~180 MB VRAM at any resolution (4K/16K/32K)!
+    const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 84ull;
     const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (180ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
     maxBandRows = std::clamp(capByVram, 64u, 1080u);
   }

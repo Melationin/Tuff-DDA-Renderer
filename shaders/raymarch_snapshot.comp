@@ -1317,13 +1317,12 @@ uint pcgHash(uint v) {
 void progressiveSample(uint baseSeed, uint idx, out vec2 outOff, out float outW) {
     uint bx = ((idx & 1u) << 5u) | ((idx & 2u) << 3u) | ((idx & 4u) << 1u) |
               ((idx & 8u) >> 1u) | ((idx & 16u) >> 3u) | ((idx & 32u) >> 5u);
-    const uint kSobolV1[6] = uint[6](32u, 48u, 40u, 60u, 34u, 51u);
-    uint by = 0u;
-    for (uint b = 0u; b < 6u; ++b) {
-        if (((idx >> b) & 1u) != 0u) {
-            by ^= kSobolV1[b];
-        }
-    }
+    uint by = ((idx & 1u) * 32u)
+            ^ (((idx >> 1u) & 1u) * 48u)
+            ^ (((idx >> 2u) & 1u) * 40u)
+            ^ (((idx >> 3u) & 1u) * 60u)
+            ^ (((idx >> 4u) & 1u) * 34u)
+            ^ (((idx >> 5u) & 1u) * 51u);
     vec2 u = (vec2(float(bx ^ 6u), float(by ^ 25u)) + vec2(0.5)) * (1.0 / 64.0);
     outOff = vec2(tentWarp1D(u.x, 0.75), tentWarp1D(u.y, 0.75));
     outW = 1.0;

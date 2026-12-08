@@ -48,6 +48,7 @@ layout(location = 2) out vec2 vUv;
 layout(location = 3) flat out uint vTexLayer;
 layout(location = 4) flat out uint vTintRgba;
 layout(location = 5) flat out uint vFlags;
+layout(location = 6) flat out vec4 vUvRect;
 
 void main() {
     EntityInstanceGpu inst = instances[gl_InstanceIndex];
@@ -66,6 +67,7 @@ void main() {
     vTexLayer = inst.texLayer;
     vTintRgba = inst.tintRgba;
     vFlags = inst.flags;
+    vUvRect = inst.uvRect;
 
     vec4 clip = ubo.viewProj * vec4(worldRel, 1.0);
     clip.y = clip.y * pc.bandScaleY + clip.w * pc.bandBiasY;
