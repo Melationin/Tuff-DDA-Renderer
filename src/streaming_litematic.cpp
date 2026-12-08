@@ -147,6 +147,32 @@ public:
     return static_cast<int64_t>(loadBe64(b));
   }
 
+  float readF32() {
+    const uint32_t u = static_cast<uint32_t>(readI32());
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+  }
+
+  double readF64() {
+    const uint64_t u = static_cast<uint64_t>(readI64());
+    double d = 0.0;
+    std::memcpy(&d, &u, sizeof(d));
+    return d;
+  }
+
+  double readNumberByType(uint8_t t) {
+    switch (t) {
+    case 1u: return static_cast<double>(static_cast<int8_t>(readU8()));
+    case 2u: return static_cast<double>(static_cast<int16_t>(readU16()));
+    case 3u: return static_cast<double>(readI32());
+    case 4u: return static_cast<double>(readI64());
+    case 5u: return static_cast<double>(readF32());
+    case 6u: return readF64();
+    default: throw StreamError("Expected NBT numeric tag");
+    }
+  }
+
   void readString(std::string& out) {
     const uint16_t len = readU16();
     out.resize(len);
@@ -215,7 +241,7 @@ public:
   }
 
   void skipPayload(uint8_t tagType, int depth = 0) {
-    if (depth > 128) throw StreamError("NBT nesting depth exceeded");
+    if (depth > 512) throw StreamError("NBT nesting depth exceeded");
     switch (tagType) {
     case 0u: return;
     case 1u: skipBytes(1); return;
@@ -406,6 +432,225 @@ uint16_t internPaletteEntry(ZlibFileStream& s, ModelBaker& baker,
   }
   if (blockName.empty()) return 0u;
   return baker.internBlockState(blockName, propsScratch);
+}
+
+std::string readItemCompoundId(ZlibFileStream& s, std::string& keyBuf, std::string& valBuf) {
+  std::string itemId;
+  while (true) {
+    const uint8_t t = s.readU8();
+    if (t == 0u) break;
+    s.readString(keyBuf);
+    if (keyBuf == "id" && t == 8u) {
+      s.readString(valBuf);
+      itemId = valBuf;
+    } else {
+      s.skipPayload(t, 4);
+    }
+  }
+  return itemId;
+}
+
+void readFloat3List(ZlibFileStream& s, uint8_t tagType, std::array<float, 3>& out) {
+  if (tagType != 9u) {
+    s.skipPayload(tagType, 4);
+    return;
+  }
+  const uint8_t et = s.readU8();
+  const int32_t count = s.readI32();
+  if (count < 0) throw StreamError("Negative float list length");
+  for (int32_t i = 0; i < count; ++i) {
+    if (et >= 1u && et <= 6u) {
+      const double v = s.readNumberByType(et);
+      if (i < 3) out[static_cast<size_t>(i)] = static_cast<float>(v);
+    } else {
+      s.skipPayload(et, 5);
+    }
+  }
+}
+
+bool parseEntityCompound(ZlibFileStream& s,
+                         SchematicEntity& out,
+                         std::string& keyBuf,
+                         std::string& valBuf) {
+  out = SchematicEntity{};
+  bool hasPos = false;
+  while (true) {
+    const uint8_t t = s.readU8();
+    if (t == 0u) break;
+    s.readString(keyBuf);
+    if (keyBuf == "id" && t == 8u) {
+      s.readString(out.id);
+    } else if (keyBuf == "Pos" && t == 9u) {
+      const uint8_t et = s.readU8();
+      const int32_t cnt = s.readI32();
+      if (cnt < 0) throw StreamError("Negative Pos list length");
+      double xyz[3]{0.0, 0.0, 0.0};
+      for (int32_t i = 0; i < cnt; ++i) {
+        if (et >= 1u && et <= 6u) {
+          const double v = s.readNumberByType(et);
+          if (i < 3) xyz[i] = v;
+        } else {
+          s.skipPayload(et, 4);
+        }
+      }
+      if (cnt >= 3) {
+        out.x = xyz[0];
+        out.y = xyz[1];
+        out.z = xyz[2];
+        hasPos = true;
+      }
+    } else if (keyBuf == "Rotation" && t == 9u) {
+      const uint8_t et = s.readU8();
+      const int32_t cnt = s.readI32();
+      if (cnt < 0) throw StreamError("Negative Rotation list length");
+      for (int32_t i = 0; i < cnt; ++i) {
+        if (et >= 1u && et <= 6u) {
+          const double v = s.readNumberByType(et);
+          if (i == 0) out.yaw = static_cast<float>(v);
+          else if (i == 1) out.pitch = static_cast<float>(v);
+        } else {
+          s.skipPayload(et, 4);
+        }
+      }
+    } else if ((keyBuf == "Facing" || keyBuf == "facing") && ZlibFileStream::isIntType(t)) {
+      out.facing = static_cast<int32_t>(s.readIntByType(t));
+    } else if (keyBuf == "TileX" && ZlibFileStream::isIntType(t)) {
+      out.tileX = static_cast<int32_t>(s.readIntByType(t));
+      out.hasTilePos = true;
+    } else if (keyBuf == "TileY" && ZlibFileStream::isIntType(t)) {
+      out.tileY = static_cast<int32_t>(s.readIntByType(t));
+      out.hasTilePos = true;
+    } else if (keyBuf == "TileZ" && ZlibFileStream::isIntType(t)) {
+      out.tileZ = static_cast<int32_t>(s.readIntByType(t));
+      out.hasTilePos = true;
+    } else if (keyBuf == "Invisible" && ZlibFileStream::isIntType(t)) {
+      out.invisible = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "IsBaby" && ZlibFileStream::isIntType(t)) {
+      if (s.readIntByType(t) != 0) out.isBaby = true;
+    } else if (keyBuf == "Age" && ZlibFileStream::isIntType(t)) {
+      if (s.readIntByType(t) < 0) out.isBaby = true;
+    } else if (keyBuf == "Sitting" && ZlibFileStream::isIntType(t)) {
+      out.sitting = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "Sleeping" && ZlibFileStream::isIntType(t)) {
+      out.sleeping = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "NoBasePlate" && ZlibFileStream::isIntType(t)) {
+      out.noBasePlate = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "ShowArms" && ZlibFileStream::isIntType(t)) {
+      out.showArms = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "Small" && ZlibFileStream::isIntType(t)) {
+      out.smallArmorStand = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "Sheared" && ZlibFileStream::isIntType(t)) {
+      out.sheared = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "Size" && ZlibFileStream::isIntType(t)) {
+      out.size = static_cast<int32_t>(s.readIntByType(t));
+    } else if (keyBuf == "Variant" && ZlibFileStream::isIntType(t)) {
+      out.variantInt = static_cast<int32_t>(s.readIntByType(t));
+    } else if ((keyBuf == "CollarColor" || keyBuf == "Color") && ZlibFileStream::isIntType(t)) {
+      out.collarColor = static_cast<int32_t>(s.readIntByType(t));
+    } else if ((keyBuf == "Type" || keyBuf == "MainGene" || keyBuf == "variant") && t == 8u) {
+      s.readString(out.variantStr);
+    } else if (keyBuf == "ItemRotation" && ZlibFileStream::isIntType(t)) {
+      out.itemRotation = static_cast<int32_t>(s.readIntByType(t));
+    } else if ((keyBuf == "Item" || keyBuf == "item") && t == 10u) {
+      out.itemId = readItemCompoundId(s, keyBuf, valBuf);
+    } else if (keyBuf == "ArmorItems" && t == 9u) {
+      const uint8_t et = s.readU8();
+      const int32_t cnt = s.readI32();
+      if (cnt < 0) throw StreamError("Negative ArmorItems list length");
+      for (int32_t i = 0; i < cnt; ++i) {
+        if (et == 10u) {
+          std::string id = readItemCompoundId(s, keyBuf, valBuf);
+          if (i < 4) out.armorItems[static_cast<size_t>(i)] = std::move(id);
+        } else {
+          s.skipPayload(et, 4);
+        }
+      }
+    } else if (keyBuf == "HandItems" && t == 9u) {
+      const uint8_t et = s.readU8();
+      const int32_t cnt = s.readI32();
+      if (cnt < 0) throw StreamError("Negative HandItems list length");
+      for (int32_t i = 0; i < cnt; ++i) {
+        if (et == 10u) {
+          std::string id = readItemCompoundId(s, keyBuf, valBuf);
+          if (i < 2) out.handItems[static_cast<size_t>(i)] = std::move(id);
+        } else {
+          s.skipPayload(et, 4);
+        }
+      }
+    } else if (keyBuf == "equipment" && t == 10u) {
+      // MC 1.21.5+ / 26.x unified equipment compound: {feet, legs, chest, head, mainhand, offhand}
+      while (true) {
+        const uint8_t eqT = s.readU8();
+        if (eqT == 0u) break;
+        s.readString(keyBuf);
+        if (eqT == 10u) {
+          const std::string slot = keyBuf;
+          std::string id = readItemCompoundId(s, keyBuf, valBuf);
+          if (slot == "feet") out.armorItems[0] = std::move(id);
+          else if (slot == "legs") out.armorItems[1] = std::move(id);
+          else if (slot == "chest") out.armorItems[2] = std::move(id);
+          else if (slot == "head") out.armorItems[3] = std::move(id);
+          else if (slot == "mainhand") out.handItems[0] = std::move(id);
+          else if (slot == "offhand") out.handItems[1] = std::move(id);
+        } else {
+          s.skipPayload(eqT, 4);
+        }
+      }
+    } else if (keyBuf == "VillagerData" && t == 10u) {
+      while (true) {
+        const uint8_t vt = s.readU8();
+        if (vt == 0u) break;
+        s.readString(keyBuf);
+        if (keyBuf == "type" && vt == 8u) {
+          s.readString(out.variantStr);
+        } else if (keyBuf == "profession" && vt == 8u) {
+          s.readString(out.professionStr);
+        } else {
+          s.skipPayload(vt, 4);
+        }
+      }
+    } else if (keyBuf == "Pose" && t == 10u) {
+      while (true) {
+        const uint8_t pt = s.readU8();
+        if (pt == 0u) break;
+        s.readString(keyBuf);
+        if (keyBuf == "Head") { readFloat3List(s, pt, out.poseHead); out.hasCustomPose = true; }
+        else if (keyBuf == "Body") { readFloat3List(s, pt, out.poseBody); out.hasCustomPose = true; }
+        else if (keyBuf == "LeftArm") { readFloat3List(s, pt, out.poseLeftArm); out.hasCustomPose = true; }
+        else if (keyBuf == "RightArm") { readFloat3List(s, pt, out.poseRightArm); out.hasCustomPose = true; }
+        else if (keyBuf == "LeftLeg") { readFloat3List(s, pt, out.poseLeftLeg); out.hasCustomPose = true; }
+        else if (keyBuf == "RightLeg") { readFloat3List(s, pt, out.poseRightLeg); out.hasCustomPose = true; }
+        else s.skipPayload(pt, 4);
+      }
+    } else if ((keyBuf == "block_state" || keyBuf == "BlockState") && t == 10u) {
+      while (true) {
+        const uint8_t bt = s.readU8();
+        if (bt == 0u) break;
+        s.readString(keyBuf);
+        if (keyBuf == "Name" && bt == 8u) {
+          s.readString(out.blockStateName);
+        } else {
+          s.skipPayload(bt, 4);
+        }
+      }
+    } else if (keyBuf == "transformation" && t == 9u) {
+      const uint8_t et = s.readU8();
+      const int32_t cnt = s.readI32();
+      if (cnt < 0) throw StreamError("Negative transformation length");
+      for (int32_t i = 0; i < cnt; ++i) {
+        if (et >= 1u && et <= 6u) {
+          const double v = s.readNumberByType(et);
+          if (i < 16) out.displayTransform[static_cast<size_t>(i)] = static_cast<float>(v);
+        } else {
+          s.skipPayload(et, 4);
+        }
+      }
+      if (cnt == 16) out.hasDisplayTransform = true;
+    } else {
+      s.skipPayload(t, 3);
+    }
+  }
+  return !out.id.empty() && hasPos;
 }
 
 // Compact pre-packed DDA brick produced directly by region worker threads (no PackedSection copy).
@@ -1049,6 +1294,7 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
 
           RegionJob job{};
           bool hasPos = false, hasSize = false, hasStates = false;
+          std::vector<SchematicEntity> regionEntities;
 
           while (true) {
             const uint8_t ft = stream.readU8();
@@ -1080,9 +1326,41 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
                 stream.readBytes(job.rawStates.data.get(), rawBytes);
               }
               hasStates = true;
+            } else if (keyBuf == "Entities" && ft == 9u) {
+              const uint8_t et = stream.readU8();
+              const int32_t count = stream.readI32();
+              if (count < 0) throw StreamError("Negative Entities list length");
+              regionEntities.reserve(regionEntities.size() + static_cast<size_t>(count));
+              for (int32_t i = 0; i < count; ++i) {
+                if (et == 10u) {
+                  SchematicEntity ent;
+                  if (parseEntityCompound(stream, ent, keyBuf, valBuf)) {
+                    regionEntities.push_back(std::move(ent));
+                  }
+                } else {
+                  stream.skipPayload(et, 3);
+                }
+              }
             } else {
-              // Skip Entities, TileEntities, PendingBlockTicks, PendingFluidTicks directly in stream
+              // Skip TileEntities, PendingBlockTicks, PendingFluidTicks directly in stream
               stream.skipPayload(ft, 2);
+            }
+          }
+
+          if (hasPos && hasSize && !regionEntities.empty()) {
+            const int32_t loX = job.ox + ((job.sx < 0) ? (job.sx + 1) : 0);
+            const int32_t loY = job.oy + ((job.sy < 0) ? (job.sy + 1) : 0);
+            const int32_t loZ = job.oz + ((job.sz < 0) ? (job.sz + 1) : 0);
+            for (auto& ent : regionEntities) {
+              ent.x += static_cast<double>(loX);
+              ent.y += static_cast<double>(loY);
+              ent.z += static_cast<double>(loZ);
+              if (ent.hasTilePos) {
+                ent.tileX += loX;
+                ent.tileY += loY;
+                ent.tileZ += loZ;
+              }
+              outMeta.entities.push_back(std::move(ent));
             }
           }
 

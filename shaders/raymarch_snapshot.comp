@@ -74,6 +74,10 @@ layout(std430, set = 0, binding = 9) writeonly buffer OutPixelBuf {
     uint outRgba[];
 };
 
+layout(std430, set = 0, binding = 10) writeonly buffer OutDepthBuf {
+    vec4 outDepthTrans[]; // x=opaqueNdcZ, y=transFirstNdcZ, z=packed(ts.accum.rgb, ts.remain), w=0
+};
+
 layout(push_constant) uniform PushConstants {
     int minSecX;
     int minSecY;
@@ -986,7 +990,11 @@ vec3 rayDirForUv(vec2 uv) {
     return normalize((pFar.xyz / pFar.w) - (pNear.xyz / pNear.w));
 }
 
-vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
+vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy,
+              out float outOpaqueNdcZ, out float outTransNdcZ, out vec4 outTransOverlay) {
+    outOpaqueNdcZ = 0.0;
+    outTransNdcZ = 0.0;
+    outTransOverlay = vec4(0.0, 0.0, 0.0, 1.0);
     if (pc.dimSecX == 0u || pc.dimSecY == 0u || pc.dimSecZ == 0u) {
         return evaluateSky(rd);
     }
@@ -1153,6 +1161,14 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     }
 
     vec3 skyRgb = evaluateSky(rd);
+    if (ts.firstT >= 0.0) {
+        vec3 transRel = (ro - baseRo) + rd * ts.firstT;
+        vec4 clipTr = ubo.viewProj * vec4(transRel, 1.0);
+        if (abs(clipTr.w) > 1e-6) {
+            outTransNdcZ = clamp(clipTr.z / clipTr.w, 0.0, 1.0);
+        }
+        outTransOverlay = vec4(clamp(ts.accum, 0.0, 1.0), clamp(ts.remain, 0.0, 1.0));
+    }
     if (!hit.hit) {
         if (ts.firstT >= 0.0) {
             vec3 relPos = (ro - baseRo) + rd * ts.firstT;
@@ -1164,6 +1180,13 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
             return mix(ts.accum + ts.remain * skyRgb, ubo.fogColor.rgb, fogFactor);
         }
         return skyRgb;
+    }
+    {
+        vec3 opaqueRel = (ro - baseRo) + rd * hit.t;
+        vec4 clipOp = ubo.viewProj * vec4(opaqueRel, 1.0);
+        if (abs(clipOp.w) > 1e-6) {
+            outOpaqueNdcZ = clamp(clipOp.z / clipOp.w, 0.0, 1.0);
+        }
     }
 
     float dirShade = (hit.dir < 6u) ? kDirShade[hit.dir] : 1.0;
@@ -1200,7 +1223,8 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     return mix(composited, ubo.fogColor.rgb, fogFactor);
 }
 
-vec3 traceSample(vec2 uv, float diffScale) {
+vec3 traceSample(vec2 uv, float diffScale,
+                 out float outOpaqueNdcZ, out float outTransNdcZ, out vec4 outTransOverlay) {
     vec3 baseRo = vec3(ubo.camSec.xyz - ivec3(pc.minSecX, pc.minSecY, pc.minSecZ)) * 16.0 + ubo.camFract.xyz;
     if ((pc.flags & 8u) != 0u) {
         vec2 ndc = uv * 2.0 - 1.0;
@@ -1212,12 +1236,12 @@ vec3 traceSample(vec2 uv, float diffScale) {
         vec3 ro = baseRo + right * (ndc.x * halfH * aspect) - up * (ndc.y * halfH);
         vec3 dPdx = right * ((2.0 * halfH * aspect / float(pc.width)) * diffScale);
         vec3 dPdy = -up * ((2.0 * halfH / float(pc.height)) * diffScale);
-        return traceRay(ro, baseRo, fwd, dPdx, dPdy);
+        return traceRay(ro, baseRo, fwd, dPdx, dPdy, outOpaqueNdcZ, outTransNdcZ, outTransOverlay);
     }
     vec3 rd = rayDirForUv(uv);
     vec3 rdDx = (rayDirForUv(uv + vec2(1.0 / float(pc.width), 0.0)) - rd) * diffScale;
     vec3 rdDy = (rayDirForUv(uv + vec2(0.0, 1.0 / float(pc.height))) - rd) * diffScale;
-    return traceRay(baseRo, baseRo, rd, rdDx, rdDy);
+    return traceRay(baseRo, baseRo, rd, rdDx, rdDy, outOpaqueNdcZ, outTransNdcZ, outTransOverlay);
 }
 
 void main() {
@@ -1230,10 +1254,17 @@ void main() {
     vec2 invRes = vec2(1.0 / float(pc.width), 1.0 / float(pc.height));
     vec3 rgbSum = vec3(0.0);
     float sampleCount = 1.0;
+    float bestOpaqueZ = 0.0;
+    float bestTransZ = 0.0;
+    vec4 transOverlaySum = vec4(0.0);
 
     if (pc.ssaa <= 1u) {
         vec2 uv = (vec2(float(px), float(py)) + vec2(0.5)) * invRes;
-        rgbSum = traceSample(uv, 1.0);
+        float sOpZ, sTrZ; vec4 sTrOv;
+        rgbSum = traceSample(uv, 1.0, sOpZ, sTrZ, sTrOv);
+        bestOpaqueZ = sOpZ;
+        bestTransZ = sTrZ;
+        transOverlaySum = sTrOv;
         sampleCount = 1.0;
     } else if (pc.ssaa == 2u) {
         const vec2 rgss4[4] = vec2[4](
@@ -1244,7 +1275,11 @@ void main() {
         );
         for (int i = 0; i < 4; ++i) {
             vec2 uv = (vec2(float(px), float(py)) + rgss4[i]) * invRes;
-            rgbSum += traceSample(uv, 0.5);
+            float sOpZ, sTrZ; vec4 sTrOv;
+            rgbSum += traceSample(uv, 0.5, sOpZ, sTrZ, sTrOv);
+            bestOpaqueZ = max(bestOpaqueZ, sOpZ);
+            bestTransZ = max(bestTransZ, sTrZ);
+            transOverlaySum += sTrOv;
         }
         sampleCount = 4.0;
     } else {
@@ -1252,12 +1287,21 @@ void main() {
             for (int sx = 0; sx < 4; ++sx) {
                 vec2 sub = vec2((float(sx) + 0.5) * 0.25, (float(sy) + 0.5) * 0.25);
                 vec2 uv = (vec2(float(px), float(py)) + sub) * invRes;
-                rgbSum += traceSample(uv, 0.25);
+                float sOpZ, sTrZ; vec4 sTrOv;
+                rgbSum += traceSample(uv, 0.25, sOpZ, sTrZ, sTrOv);
+                bestOpaqueZ = max(bestOpaqueZ, sOpZ);
+                bestTransZ = max(bestTransZ, sTrZ);
+                transOverlaySum += sTrOv;
             }
         }
         sampleCount = 16.0;
     }
 
+    uint outIdx = gl_GlobalInvocationID.y * pc.width + px;
     vec3 avgRgb = clamp(rgbSum / sampleCount, 0.0, 1.0);
-    outRgba[gl_GlobalInvocationID.y * pc.width + px] = packUnorm4x8(vec4(avgRgb, 1.0));
+    outRgba[outIdx] = packUnorm4x8(vec4(avgRgb, 1.0));
+    if ((pc.flags & 16u) != 0u) {
+        vec4 avgTrans = clamp(transOverlaySum / sampleCount, 0.0, 1.0);
+        outDepthTrans[outIdx] = vec4(bestOpaqueZ, bestTransZ, uintBitsToFloat(packUnorm4x8(avgTrans)), 0.0);
+    }
 }

@@ -61,6 +61,10 @@ set(DDA_SHADER_LIST
   raymarch_snapshot.comp
   pathtrace_snapshot.comp
   pathtrace_resolve.comp
+  entity_seed.vert
+  entity_seed.frag
+  entity_instanced.vert
+  entity_instanced.frag
 )
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(DDA_SHADER_SPVS)
@@ -82,6 +86,7 @@ add_custom_target(dda_shaders DEPENDS ${DDA_SHADER_SPVS})
 add_library(dda_renderer_lib STATIC
   src/api.cpp
   src/assets.cpp
+  src/entity_mesher.cpp
   src/model_baker.cpp
   src/schematic_loader.cpp
   src/streaming_litematic.cpp

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "assets.hpp"
+#include "entity_types.hpp"
 #include "vk_types.hpp"
 
 namespace tuff::vkc {
@@ -57,6 +58,7 @@ bool runHeadlessRaymarchSnapshots(
     const HeadlessSnapshotConfig& cfg,
     const std::vector<SnapshotView>& views,
     HeadlessSnapshotStats& outStats,
-    std::string& outError);
+    std::string& outError,
+    EntityRenderScene* entityScene = nullptr);
 
 } // namespace tuff::vkc

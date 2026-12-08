@@ -25,6 +25,7 @@
 
 #include "assets.hpp"
 #include "cpu_snapshot.hpp"
+#include "entity_mesher.hpp"
 #include "headless_snapshot.hpp"
 #include "model_baker.hpp"
 #include "schematic_loader.hpp"
@@ -563,6 +564,7 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
   int32_t bMaxX = 0, bMaxY = 0, bMaxZ = 0;
   RaymarchWorldData rmData;
   AssetPack assets;
+  EntityRenderScene entityScene;
 
   const std::wstring schExt = lowerExt(opts.schematicPath);
   if (schExt == L".litematic") {
@@ -586,7 +588,17 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
     bMaxY = sMeta.maxY;
     bMaxZ = sMeta.maxZ;
 
+    if (!sMeta.entities.empty()) {
+      preInternEntityBlockStates(sMeta.entities, *baker);
+    }
     assets = baker->finalizeAssetPack();
+    if (!sMeta.entities.empty()) {
+      const double originX = 0.5 * (static_cast<double>(bMinX) + static_cast<double>(bMaxX) + 1.0);
+      const double originY = 0.5 * (static_cast<double>(bMinY) + static_cast<double>(bMaxY) + 1.0);
+      const double originZ = 0.5 * (static_cast<double>(bMinZ) + static_cast<double>(bMaxZ) + 1.0);
+      entityScene = buildEntityRenderScene(sMeta.entities, *baker, assets, originX, originY, originZ);
+      std::vector<SchematicEntity>().swap(sMeta.entities);
+    }
     baker.reset();
   } else {
     LoadedSchematic sch;
@@ -825,7 +837,8 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
     outResult.ramAfterFreeMB = queryProcessRamMB();
   } else {
     HeadlessSnapshotStats gpuStats{};
-    if (!runHeadlessRaymarchSnapshots(assets, rmData, lightmapRgba, snapCfg, views, gpuStats, outError)) {
+    if (!runHeadlessRaymarchSnapshots(assets, rmData, lightmapRgba, snapCfg, views, gpuStats, outError,
+                                      entityScene.empty() ? nullptr : &entityScene)) {
       return false;
     }
     outResult.deviceName = gpuStats.gpuName;

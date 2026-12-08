@@ -73,6 +73,22 @@ struct PathTraceResolvePC {
 };
 static_assert(sizeof(PathTraceResolvePC) == 32, "PathTraceResolvePC must be 32 bytes");
 
+struct EntitySeedPC {
+  uint32_t width;
+  uint32_t bandRows;
+};
+static_assert(sizeof(EntitySeedPC) == 8, "EntitySeedPC must be 8 bytes");
+
+struct EntityDrawPC {
+  float originToCam[3];
+  uint32_t width;
+  float bandScaleY;
+  float bandBiasY;
+  uint32_t bandRows;
+  uint32_t flags;
+};
+static_assert(sizeof(EntityDrawPC) == 32, "EntityDrawPC must be 32 bytes");
+
 struct EmissiveLightGpu {
   float posScale[4]; // xyz = grid-space voxel center, w = unbiased subsample weightScale
   float radCdf[4];   // rgb = linear emissive radiance, w = global power CDF in (0..1]
@@ -607,7 +623,8 @@ void cmdImageBarrier(VkCommandBuffer cmd,
                      VkPipelineStageFlags2 dstStage,
                      VkAccessFlags2 dstAccess,
                      uint32_t mipLevels,
-                     uint32_t layers) {
+                     uint32_t layers,
+                     VkImageAspectFlags aspectMask = VK_IMAGE_ASPECT_COLOR_BIT) {
   VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
   b.srcStageMask = srcStage;
   b.srcAccessMask = srcAccess;
@@ -618,7 +635,7 @@ void cmdImageBarrier(VkCommandBuffer cmd,
   b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   b.image = image;
-  b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  b.subresourceRange.aspectMask = aspectMask;
   b.subresourceRange.baseMipLevel = 0;
   b.subresourceRange.levelCount = mipLevels;
   b.subresourceRange.baseArrayLayer = 0;
@@ -687,6 +704,7 @@ struct HeadlessCtx {
   VkDevice device = VK_NULL_HANDLE;
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t queueFamily = 0;
+  bool hasGraphicsAndDynRendering = false;
   float timestampPeriodNs = 1.0f;
   VmaAllocator allocator = VK_NULL_HANDLE;
 
@@ -708,7 +726,27 @@ struct HeadlessCtx {
   AllocatedBuffer raymarchLightBuffer;
   AllocatedBuffer uniformBuffer;
   AllocatedBuffer outPixelBuffer;
+  AllocatedBuffer entityDepthBuffer;
   AllocatedBuffer readbackBuffer;
+
+  // Instanced Entity Graphics Pass resources (allocated only when entities exist in DDA mode)
+  AllocatedBuffer entityVertexBuffer;
+  AllocatedBuffer entityIndexBuffer;
+  AllocatedBuffer entityInstanceBuffer;
+  AllocatedImage entityTexImage;
+  VkSampler entityTexSampler = VK_NULL_HANDLE;
+  AllocatedImage entityColorMsaa;
+  AllocatedImage entityDepthMsaa;
+  AllocatedImage entityResolveImg;
+  VkDescriptorSetLayout entitySeedSetLayout = VK_NULL_HANDLE;
+  VkPipelineLayout entitySeedPipelineLayout = VK_NULL_HANDLE;
+  VkPipeline entitySeedPipeline = VK_NULL_HANDLE;
+  VkDescriptorSetLayout entityDrawSetLayout = VK_NULL_HANDLE;
+  VkPipelineLayout entityDrawPipelineLayout = VK_NULL_HANDLE;
+  VkPipeline entityDrawPipeline = VK_NULL_HANDLE;
+  VkDescriptorPool entityDescPool = VK_NULL_HANDLE;
+  VkDescriptorSet entitySeedSet = VK_NULL_HANDLE;
+  VkDescriptorSet entityDrawSet = VK_NULL_HANDLE;
 
   // Path tracer band buffers & pipelines (allocated only when cfg.pathTrace == true)
   AllocatedBuffer ptDiffA;
@@ -759,6 +797,14 @@ struct HeadlessCtx {
     };
 
     if (device != VK_NULL_HANDLE) {
+      if (entityDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, entityDescPool, nullptr);
+      if (entityDrawPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, entityDrawPipeline, nullptr);
+      if (entityDrawPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, entityDrawPipelineLayout, nullptr);
+      if (entityDrawSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, entityDrawSetLayout, nullptr);
+      if (entitySeedPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, entitySeedPipeline, nullptr);
+      if (entitySeedPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, entitySeedPipelineLayout, nullptr);
+      if (entitySeedSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, entitySeedSetLayout, nullptr);
+      if (entityTexSampler != VK_NULL_HANDLE) vkDestroySampler(device, entityTexSampler, nullptr);
       if (descPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descPool, nullptr);
       if (ptResolvePipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, ptResolvePipeline, nullptr);
       if (ptResolvePipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, ptResolvePipelineLayout, nullptr);
@@ -773,8 +819,16 @@ struct HeadlessCtx {
       if (cmdPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, cmdPool, nullptr);
     }
 
+    destroyImg(entityResolveImg);
+    destroyImg(entityDepthMsaa);
+    destroyImg(entityColorMsaa);
+    destroyImg(entityTexImage);
     destroyImg(blockTexImage);
     destroyImg(lightmapImage);
+    destroyBuf(entityInstanceBuffer);
+    destroyBuf(entityIndexBuffer);
+    destroyBuf(entityVertexBuffer);
+    destroyBuf(entityDepthBuffer);
     destroyBuf(ptOidnReadback);
     destroyBuf(ptCoarseMaskBuf);
     destroyBuf(ptMacroPrefixBuf);
@@ -875,10 +929,16 @@ struct HeadlessCtx {
     return true;
   }
 
-  bool uploadStorageBuffer(const void* data, VkDeviceSize byteSize, AllocatedBuffer& outBuf, std::string& error) {
+  bool uploadDeviceBuffer(const void* data,
+                          VkDeviceSize byteSize,
+                          VkBufferUsageFlags usage,
+                          VkPipelineStageFlags2 dstStage,
+                          VkAccessFlags2 dstAccess,
+                          AllocatedBuffer& outBuf,
+                          std::string& error) {
     const VkDeviceSize allocBytes = std::max<VkDeviceSize>(byteSize, 64ull);
     if (!createBuffer(allocBytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, outBuf, error)) {
       return false;
     }
@@ -918,7 +978,7 @@ struct HeadlessCtx {
       if (offset + chunkBytes >= allocBytes) {
         cmdBufferBarrier(cmd, outBuf.buffer,
                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+                         dstStage, dstAccess);
       }
       if (!submitAndWait(error)) {
         ok = false;
@@ -927,6 +987,12 @@ struct HeadlessCtx {
     }
     vmaDestroyBuffer(allocator, staging.buffer, staging.allocation);
     return ok;
+  }
+
+  bool uploadStorageBuffer(const void* data, VkDeviceSize byteSize, AllocatedBuffer& outBuf, std::string& error) {
+    return uploadDeviceBuffer(data, byteSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                              outBuf, error);
   }
 
   bool initComputeDevice(std::string& outGpuName, std::string& error) {
@@ -989,6 +1055,7 @@ struct HeadlessCtx {
       uint32_t qFamily = 0;
       int64_t score = -1;
       bool hasAniso = false;
+      bool hasGraphicsDyn = false;
       float maxAniso = 1.0f;
       VkPhysicalDeviceProperties props{};
     } best{};
@@ -1014,12 +1081,26 @@ struct HeadlessCtx {
       vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCount, qfs.data());
 
       bool foundQueue = false;
+      bool queueHasGraphics = false;
       uint32_t chosenQf = 0;
+      // Prefer a unified Graphics+Compute queue so Vulkan 1.3 instanced entity rasterization runs on the same queue!
       for (uint32_t i = 0; i < qfCount; ++i) {
-        if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 && qfs[i].timestampValidBits > 0) {
+        if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+                (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT) &&
+            qfs[i].timestampValidBits > 0) {
           chosenQf = i;
           foundQueue = true;
+          queueHasGraphics = true;
           break;
+        }
+      }
+      if (!foundQueue) {
+        for (uint32_t i = 0; i < qfCount; ++i) {
+          if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 && qfs[i].timestampValidBits > 0) {
+            chosenQf = i;
+            foundQueue = true;
+            break;
+          }
         }
       }
       if (!foundQueue) {
@@ -1047,6 +1128,7 @@ struct HeadlessCtx {
         best.qFamily = chosenQf;
         best.score = score;
         best.hasAniso = (f2.features.samplerAnisotropy == VK_TRUE);
+        best.hasGraphicsDyn = queueHasGraphics && (f13.dynamicRendering == VK_TRUE);
         best.maxAniso = best.hasAniso ? std::min(16.0f, props.limits.maxSamplerAnisotropy) : 1.0f;
         best.props = props;
       }
@@ -1059,11 +1141,13 @@ struct HeadlessCtx {
 
     physicalDevice = best.pd;
     queueFamily = best.qFamily;
+    hasGraphicsAndDynRendering = best.hasGraphicsDyn;
     timestampPeriodNs = best.props.limits.timestampPeriod;
     outGpuName = best.props.deviceName;
 
     VkPhysicalDeviceVulkan13Features enable13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     enable13.synchronization2 = VK_TRUE;
+    enable13.dynamicRendering = best.hasGraphicsDyn ? VK_TRUE : VK_FALSE;
 
     VkPhysicalDeviceFeatures enable10{};
     enable10.samplerAnisotropy = best.hasAniso ? VK_TRUE : VK_FALSE;
@@ -1269,10 +1353,15 @@ struct HeadlessCtx {
     vkCmdCopyBufferToImage(cmd, staging.buffer, blockTexImage.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mipLevels, regions.data());
 
+    const VkPipelineStageFlags2 texShaderStages =
+        hasGraphicsAndDynRendering
+            ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
     cmdImageBarrier(cmd, blockTexImage.image,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    texShaderStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                     mipLevels, layerCount);
 
     cmdImageBarrier(cmd, lightmapImage.image,
@@ -1292,7 +1381,7 @@ struct HeadlessCtx {
     cmdImageBarrier(cmd, lightmapImage.image,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    texShaderStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                     1, 1);
 
     const bool ok = submitAndWait(error);
@@ -1339,7 +1428,7 @@ struct HeadlessCtx {
   }
 
   bool createComputePipeline(const std::filesystem::path& shaderDir, std::string& error) {
-    const VkDescriptorSetLayoutBinding bindings[10] = {
+    const VkDescriptorSetLayoutBinding bindings[11] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1350,9 +1439,10 @@ struct HeadlessCtx {
         {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dslci.bindingCount = 10;
+    dslci.bindingCount = 11;
     dslci.pBindings = bindings;
     VkResult res = vkCreateDescriptorSetLayout(device, &dslci, nullptr, &setLayout);
     if (res != VK_SUCCESS) {
@@ -1407,7 +1497,7 @@ struct HeadlessCtx {
 
     const VkDescriptorPoolSize poolSizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1440,8 +1530,9 @@ struct HeadlessCtx {
     const VkDescriptorImageInfo lmInfo{lightmapSampler, lightmapImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorBufferInfo lightInfo{raymarchLightBuffer.buffer, 0, raymarchLightBuffer.size};
     const VkDescriptorBufferInfo outInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
+    const VkDescriptorBufferInfo depthInfo{entityDepthBuffer.buffer, 0, entityDepthBuffer.size};
 
-    const VkWriteDescriptorSet writes[10] = {
+    const VkWriteDescriptorSet writes[11] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gridInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &maskInfo, nullptr},
@@ -1452,8 +1543,422 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfo, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lightInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 9, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &depthInfo, nullptr},
     };
-    vkUpdateDescriptorSets(device, 10, writes, 0, nullptr);
+    vkUpdateDescriptorSets(device, 11, writes, 0, nullptr);
+    return true;
+  }
+
+  bool createEntityResourcesAndPipelines(const EntityRenderScene& scene,
+                                         uint32_t width,
+                                         uint32_t bandCapacityRows,
+                                         const std::filesystem::path& shaderDir,
+                                         std::string& error) {
+    // 1. Upload shared vertex, index, and instance buffers
+    if (!uploadDeviceBuffer(scene.vertices.data(),
+                            VkDeviceSize(scene.vertices.size()) * sizeof(EntityVertex),
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+                            entityVertexBuffer, error) ||
+        !uploadDeviceBuffer(scene.indices.data(),
+                            VkDeviceSize(scene.indices.size()) * sizeof(uint32_t),
+                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT,
+                            entityIndexBuffer, error) ||
+        !uploadDeviceBuffer(scene.instances.data(),
+                            VkDeviceSize(scene.instances.size()) * sizeof(EntityInstanceGpu),
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                            entityInstanceBuffer, error)) {
+      return false;
+    }
+
+    // 2. Upload crisp 1:1 entity texture array
+    const uint32_t texW = std::max(1u, scene.texAtlas.width);
+    const uint32_t texH = std::max(1u, scene.texAtlas.height);
+    const uint32_t layers = std::max(1u, scene.texAtlas.layerCount);
+    {
+      VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      ici.imageType = VK_IMAGE_TYPE_2D;
+      ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+      ici.extent = {texW, texH, 1};
+      ici.mipLevels = 1;
+      ici.arrayLayers = layers;
+      ici.samples = VK_SAMPLE_COUNT_1_BIT;
+      ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+      ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      VmaAllocationCreateInfo aci{};
+      aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+      VkResult res = vmaCreateImage(allocator, &ici, &aci, &entityTexImage.image, &entityTexImage.allocation, nullptr);
+      if (res != VK_SUCCESS) {
+        error = "vmaCreateImage(entityTex) failed: " + vkResultStr(res);
+        return false;
+      }
+      VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      ivci.image = entityTexImage.image;
+      ivci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+      ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+      ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      ivci.subresourceRange.levelCount = 1;
+      ivci.subresourceRange.layerCount = layers;
+      res = vkCreateImageView(device, &ivci, nullptr, &entityTexImage.view);
+      if (res != VK_SUCCESS) {
+        error = "vkCreateImageView(entityTex) failed: " + vkResultStr(res);
+        return false;
+      }
+
+      const VkDeviceSize totalBytes = VkDeviceSize(texW) * texH * 4ull * layers;
+      AllocatedBuffer staging{};
+      if (!createBuffer(totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO,
+                        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                        staging, error)) {
+        return false;
+      }
+      if (scene.texAtlas.rgbaLayers.size() >= totalBytes) {
+        std::memcpy(staging.info.pMappedData, scene.texAtlas.rgbaLayers.data(), static_cast<size_t>(totalBytes));
+      } else {
+        std::memset(staging.info.pMappedData, 0xFF, static_cast<size_t>(totalBytes));
+      }
+      vmaFlushAllocation(allocator, staging.allocation, 0, totalBytes);
+
+      if (!beginCmd(error)) {
+        vmaDestroyBuffer(allocator, staging.buffer, staging.allocation);
+        return false;
+      }
+      cmdImageBarrier(cmd, entityTexImage.image,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      1, layers);
+      VkBufferImageCopy cpy{};
+      cpy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      cpy.imageSubresource.layerCount = layers;
+      cpy.imageExtent = {texW, texH, 1};
+      vkCmdCopyBufferToImage(cmd, staging.buffer, entityTexImage.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy);
+      cmdImageBarrier(cmd, entityTexImage.image,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                      1, layers);
+      const bool ok = submitAndWait(error);
+      vmaDestroyBuffer(allocator, staging.buffer, staging.allocation);
+      if (!ok) return false;
+
+      VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+      sci.magFilter = VK_FILTER_NEAREST;
+      sci.minFilter = VK_FILTER_NEAREST;
+      sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      res = vkCreateSampler(device, &sci, nullptr, &entityTexSampler);
+      if (res != VK_SUCCESS) {
+        error = "vkCreateSampler(entityTex) failed: " + vkResultStr(res);
+        return false;
+      }
+    }
+
+    // 3. Create offscreen band 4x MSAA Color + Depth attachments + 1x Resolve image
+    auto createAttachment = [&](VkFormat fmt, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
+                                VkImageAspectFlags aspect, AllocatedImage& outImg) -> bool {
+      VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      ici.imageType = VK_IMAGE_TYPE_2D;
+      ici.format = fmt;
+      ici.extent = {width, bandCapacityRows, 1};
+      ici.mipLevels = 1;
+      ici.arrayLayers = 1;
+      ici.samples = samples;
+      ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+      ici.usage = usage;
+      ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      VmaAllocationCreateInfo aci{};
+      aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+      VkResult res = vmaCreateImage(allocator, &ici, &aci, &outImg.image, &outImg.allocation, nullptr);
+      if (res != VK_SUCCESS) {
+        error = "vmaCreateImage(entityAttachment) failed: " + vkResultStr(res);
+        return false;
+      }
+      VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      ivci.image = outImg.image;
+      ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      ivci.format = fmt;
+      ivci.subresourceRange.aspectMask = aspect;
+      ivci.subresourceRange.levelCount = 1;
+      ivci.subresourceRange.layerCount = 1;
+      res = vkCreateImageView(device, &ivci, nullptr, &outImg.view);
+      if (res != VK_SUCCESS) {
+        error = "vkCreateImageView(entityAttachment) failed: " + vkResultStr(res);
+        return false;
+      }
+      return true;
+    };
+
+    if (!createAttachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, entityColorMsaa) ||
+        !createAttachment(VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, entityDepthMsaa) ||
+        !createAttachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, entityResolveImg)) {
+      return false;
+    }
+
+    // 4. Create Descriptor Set Layouts, Pipeline Layouts, and Vulkan 1.3 Dynamic Rendering Pipelines
+    auto loadShaderMod = [&](const char* spvName, VkShaderModule& outMod) -> bool {
+      std::vector<uint32_t> words;
+      if (!readSpirvWords(resolveShaderPathByName(shaderDir, spvName), words, error)) return false;
+      VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+      smci.codeSize = words.size() * sizeof(uint32_t);
+      smci.pCode = words.data();
+      const VkResult res = vkCreateShaderModule(device, &smci, nullptr, &outMod);
+      if (res != VK_SUCCESS) {
+        error = std::string("vkCreateShaderModule(") + spvName + ") failed: " + vkResultStr(res);
+        return false;
+      }
+      return true;
+    };
+
+    // 4a. Seed pipeline
+    {
+      const VkDescriptorSetLayoutBinding seedB[2] = {
+          {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+          {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+      };
+      VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+      dslci.bindingCount = 2;
+      dslci.pBindings = seedB;
+      if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &entitySeedSetLayout) != VK_SUCCESS) {
+        error = "vkCreateDescriptorSetLayout(entitySeed) failed";
+        return false;
+      }
+      VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(EntitySeedPC)};
+      VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+      plci.setLayoutCount = 1;
+      plci.pSetLayouts = &entitySeedSetLayout;
+      plci.pushConstantRangeCount = 1;
+      plci.pPushConstantRanges = &pcr;
+      if (vkCreatePipelineLayout(device, &plci, nullptr, &entitySeedPipelineLayout) != VK_SUCCESS) {
+        error = "vkCreatePipelineLayout(entitySeed) failed";
+        return false;
+      }
+      VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+      if (!loadShaderMod("entity_seed.vert.spv", vs) || !loadShaderMod("entity_seed.frag.spv", fs)) {
+        if (vs) vkDestroyShaderModule(device, vs, nullptr);
+        if (fs) vkDestroyShaderModule(device, fs, nullptr);
+        return false;
+      }
+      VkPipelineShaderStageCreateInfo stages[2]{};
+      stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+      stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr};
+
+      VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+      VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+      ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+      vp.viewportCount = 1;
+      vp.scissorCount = 1;
+      VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+      rs.polygonMode = VK_POLYGON_MODE_FILL;
+      rs.cullMode = VK_CULL_MODE_NONE;
+      rs.lineWidth = 1.0f;
+      VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+      ms.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
+      VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+      ds.depthTestEnable = VK_TRUE;
+      ds.depthWriteEnable = VK_TRUE;
+      ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+      VkPipelineColorBlendAttachmentState cbAtt{};
+      cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+      VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+      cb.attachmentCount = 1;
+      cb.pAttachments = &cbAtt;
+      const VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+      VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+      dyn.dynamicStateCount = 2;
+      dyn.pDynamicStates = dynStates;
+
+      const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+      VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+      rci.colorAttachmentCount = 1;
+      rci.pColorAttachmentFormats = &colorFmt;
+      rci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+      VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+      gpci.pNext = &rci;
+      gpci.stageCount = 2;
+      gpci.pStages = stages;
+      gpci.pVertexInputState = &vi;
+      gpci.pInputAssemblyState = &ia;
+      gpci.pViewportState = &vp;
+      gpci.pRasterizationState = &rs;
+      gpci.pMultisampleState = &ms;
+      gpci.pDepthStencilState = &ds;
+      gpci.pColorBlendState = &cb;
+      gpci.pDynamicState = &dyn;
+      gpci.layout = entitySeedPipelineLayout;
+      const VkResult res = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &entitySeedPipeline);
+      vkDestroyShaderModule(device, vs, nullptr);
+      vkDestroyShaderModule(device, fs, nullptr);
+      if (res != VK_SUCCESS) {
+        error = "vkCreateGraphicsPipelines(entitySeed) failed: " + vkResultStr(res);
+        return false;
+      }
+    }
+
+    // 4b. Instanced Entity Draw pipeline
+    {
+      const VkDescriptorSetLayoutBinding drawB[6] = {
+          {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+          {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+          {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+          {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+          {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+          {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+      };
+      VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+      dslci.bindingCount = 6;
+      dslci.pBindings = drawB;
+      if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &entityDrawSetLayout) != VK_SUCCESS) {
+        error = "vkCreateDescriptorSetLayout(entityDraw) failed";
+        return false;
+      }
+      VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(EntityDrawPC)};
+      VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+      plci.setLayoutCount = 1;
+      plci.pSetLayouts = &entityDrawSetLayout;
+      plci.pushConstantRangeCount = 1;
+      plci.pPushConstantRanges = &pcr;
+      if (vkCreatePipelineLayout(device, &plci, nullptr, &entityDrawPipelineLayout) != VK_SUCCESS) {
+        error = "vkCreatePipelineLayout(entityDraw) failed";
+        return false;
+      }
+      VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+      if (!loadShaderMod("entity_instanced.vert.spv", vs) || !loadShaderMod("entity_instanced.frag.spv", fs)) {
+        if (vs) vkDestroyShaderModule(device, vs, nullptr);
+        if (fs) vkDestroyShaderModule(device, fs, nullptr);
+        return false;
+      }
+      VkPipelineShaderStageCreateInfo stages[2]{};
+      stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+      stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr};
+
+      VkVertexInputBindingDescription vBind{};
+      vBind.binding = 0;
+      vBind.stride = sizeof(EntityVertex);
+      vBind.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+      const VkVertexInputAttributeDescription vAttrs[3] = {
+          {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(EntityVertex, pos)},
+          {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(EntityVertex, normal)},
+          {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(EntityVertex, uv)},
+      };
+      VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+      vi.vertexBindingDescriptionCount = 1;
+      vi.pVertexBindingDescriptions = &vBind;
+      vi.vertexAttributeDescriptionCount = 3;
+      vi.pVertexAttributeDescriptions = vAttrs;
+
+      VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+      ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+      vp.viewportCount = 1;
+      vp.scissorCount = 1;
+      VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+      rs.polygonMode = VK_POLYGON_MODE_FILL;
+      rs.cullMode = VK_CULL_MODE_NONE;
+      rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+      rs.lineWidth = 1.0f;
+      VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+      ms.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
+      VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+      ds.depthTestEnable = VK_TRUE;
+      ds.depthWriteEnable = VK_TRUE;
+      ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL; // Reverse-Z!
+      VkPipelineColorBlendAttachmentState cbAtt{};
+      cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+      VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+      cb.attachmentCount = 1;
+      cb.pAttachments = &cbAtt;
+      const VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+      VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+      dyn.dynamicStateCount = 2;
+      dyn.pDynamicStates = dynStates;
+
+      const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+      VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+      rci.colorAttachmentCount = 1;
+      rci.pColorAttachmentFormats = &colorFmt;
+      rci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+      VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+      gpci.pNext = &rci;
+      gpci.stageCount = 2;
+      gpci.pStages = stages;
+      gpci.pVertexInputState = &vi;
+      gpci.pInputAssemblyState = &ia;
+      gpci.pViewportState = &vp;
+      gpci.pRasterizationState = &rs;
+      gpci.pMultisampleState = &ms;
+      gpci.pDepthStencilState = &ds;
+      gpci.pColorBlendState = &cb;
+      gpci.pDynamicState = &dyn;
+      gpci.layout = entityDrawPipelineLayout;
+      const VkResult res = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &entityDrawPipeline);
+      vkDestroyShaderModule(device, vs, nullptr);
+      vkDestroyShaderModule(device, fs, nullptr);
+      if (res != VK_SUCCESS) {
+        error = "vkCreateGraphicsPipelines(entityDraw) failed: " + vkResultStr(res);
+        return false;
+      }
+    }
+
+    // 5. Allocate & write descriptor sets
+    const VkDescriptorPoolSize poolSizes[3] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
+    };
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = 2;
+    dpci.poolSizeCount = 3;
+    dpci.pPoolSizes = poolSizes;
+    if (vkCreateDescriptorPool(device, &dpci, nullptr, &entityDescPool) != VK_SUCCESS) {
+      error = "vkCreateDescriptorPool(entity) failed";
+      return false;
+    }
+    const VkDescriptorSetLayout layouts[2] = {entitySeedSetLayout, entityDrawSetLayout};
+    VkDescriptorSet sets[2]{};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = entityDescPool;
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = layouts;
+    if (vkAllocateDescriptorSets(device, &dsai, sets) != VK_SUCCESS) {
+      error = "vkAllocateDescriptorSets(entity) failed";
+      return false;
+    }
+    entitySeedSet = sets[0];
+    entityDrawSet = sets[1];
+
+    const VkDescriptorBufferInfo uboInfo{uniformBuffer.buffer, 0, uniformBuffer.size};
+    const VkDescriptorBufferInfo pxInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
+    const VkDescriptorBufferInfo depInfo{entityDepthBuffer.buffer, 0, entityDepthBuffer.size};
+    const VkDescriptorBufferInfo instInfo{entityInstanceBuffer.buffer, 0, entityInstanceBuffer.size};
+    const VkDescriptorImageInfo entTexInfo{entityTexSampler, entityTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo blkTexInfo{blockTexSampler, blockTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo lmInfo{lightmapSampler, lightmapImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    const VkWriteDescriptorSet writes[8] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entitySeedSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pxInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entitySeedSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &depInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entityDrawSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entityDrawSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &instInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entityDrawSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &entTexInfo, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entityDrawSet, 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &blkTexInfo, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entityDrawSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &depInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entityDrawSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfo, nullptr, nullptr},
+    };
+    vkUpdateDescriptorSets(device, 8, writes, 0, nullptr);
     return true;
   }
 
@@ -2000,7 +2505,8 @@ bool runHeadlessRaymarchSnapshots(
     const HeadlessSnapshotConfig& cfg,
     const std::vector<SnapshotView>& views,
     HeadlessSnapshotStats& outStats,
-    std::string& outError) {
+    std::string& outError,
+    EntityRenderScene* entityScene) {
   outStats = {};
   if (views.empty()) {
     outError = "No snapshot views provided.";
@@ -2085,6 +2591,9 @@ bool runHeadlessRaymarchSnapshots(
   // Immediately release CPU-side raymarch arrays now that all GPU buffers are resident!
   rmWorld.clearCpuData();
 
+  const bool enableEntityPass =
+      !cfg.pathTrace && ctx.hasGraphicsAndDynRendering && entityScene != nullptr && !entityScene->empty();
+
   // Allocate only a single row-band buffer and stream directly to PNG
   uint32_t maxBandRows = 1080u;
   if (cfg.pathTrace) {
@@ -2092,9 +2601,16 @@ bool runHeadlessRaymarchSnapshots(
     const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 100ull;
     const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (420ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
     maxBandRows = std::clamp(capByVram, 64u, 540u);
+  } else if (enableEntityPass) {
+    // Keep 4x MSAA Color+Depth + Resolve + DepthTrans SSBO <= ~180 MB VRAM at any resolution (4K/16K/32K)!
+    const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 56ull;
+    const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (180ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
+    maxBandRows = std::clamp(capByVram, 64u, 1080u);
   }
   const uint32_t bandCapacityRows = std::min<uint32_t>(cfg.height, maxBandRows);
   const VkDeviceSize maxBandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 4ull;
+  const VkDeviceSize entityDepthBytes =
+      enableEntityPass ? (VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 16ull) : 64ull;
   if (!ctx.createBuffer(sizeof(FrameUniforms),
                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                         VMA_MEMORY_USAGE_AUTO,
@@ -2104,6 +2620,10 @@ bool runHeadlessRaymarchSnapshots(
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0,
                         ctx.outPixelBuffer, outError) ||
+      !ctx.createBuffer(entityDepthBytes,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0,
+                        ctx.entityDepthBuffer, outError) ||
       !ctx.createBuffer(maxBandBytes,
                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                         VMA_MEMORY_USAGE_AUTO,
@@ -2157,6 +2677,12 @@ bool runHeadlessRaymarchSnapshots(
   } else {
     if (!ctx.createComputePipeline(cfg.shaderDir, outError)) {
       return false;
+    }
+    if (enableEntityPass) {
+      if (!ctx.createEntityResourcesAndPipelines(*entityScene, cfg.width, bandCapacityRows, cfg.shaderDir, outError)) {
+        return false;
+      }
+      entityScene->clearCpuData();
     }
   }
 
@@ -2526,7 +3052,7 @@ bool runHeadlessRaymarchSnapshots(
             rmWorld.minSecX, rmWorld.minSecY, rmWorld.minSecZ,
             rmWorld.dimSecX, rmWorld.dimSecY, rmWorld.dimSecZ,
             1024u,
-            viewFlags,
+            viewFlags | (enableEntityPass ? 16u : 0u),
             cfg.width,
             cfg.height,
             clampedSsaa,
@@ -2541,16 +3067,125 @@ bool runHeadlessRaymarchSnapshots(
         vkCmdPushConstants(ctx.cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx.queryPool, 0);
         vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
-        vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
 
-        cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
-                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        const VkBufferCopy copyRegion{0, 0, bandBytes};
-        vkCmdCopyBuffer(ctx.cmd, ctx.outPixelBuffer.buffer, ctx.readbackBuffer.buffer, 1, &copyRegion);
-        cmdBufferBarrier(ctx.cmd, ctx.readbackBuffer.buffer,
-                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                         VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        if (enableEntityPass) {
+          // Hardware-instanced Vulkan 1.3 entity rasterization composited via Reverse-Z voxel depth + glass overlay
+          cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+          cmdBufferBarrier(ctx.cmd, ctx.entityDepthBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+          cmdImageBarrier(ctx.cmd, ctx.entityColorMsaa.image,
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                          1, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+          cmdImageBarrier(ctx.cmd, ctx.entityDepthMsaa.image,
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                          VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                          1, 1, VK_IMAGE_ASPECT_DEPTH_BIT);
+          cmdImageBarrier(ctx.cmd, ctx.entityResolveImg.image,
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                          1, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+
+          VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+          colorAtt.imageView = ctx.entityColorMsaa.view;
+          colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+          colorAtt.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+          colorAtt.resolveImageView = ctx.entityResolveImg.view;
+          colorAtt.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+          colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+          colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+          VkRenderingAttachmentInfo depthAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+          depthAtt.imageView = ctx.entityDepthMsaa.view;
+          depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+          depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+          depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+          VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+          ri.renderArea = {{0, 0}, {cfg.width, bandRows}};
+          ri.layerCount = 1;
+          ri.colorAttachmentCount = 1;
+          ri.pColorAttachments = &colorAtt;
+          ri.pDepthAttachment = &depthAtt;
+          vkCmdBeginRendering(ctx.cmd, &ri);
+
+          const VkViewport vp{0.0f, 0.0f, static_cast<float>(cfg.width), static_cast<float>(bandRows), 0.0f, 1.0f};
+          const VkRect2D sc{{0, 0}, {cfg.width, bandRows}};
+          vkCmdSetViewport(ctx.cmd, 0, 1, &vp);
+          vkCmdSetScissor(ctx.cmd, 0, 1, &sc);
+
+          // 1) Seed 4x MSAA color + Reverse-Z opaque depth from voxel DDA pass
+          const EntitySeedPC seedPc{cfg.width, bandRows};
+          vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx.entitySeedPipeline);
+          vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx.entitySeedPipelineLayout, 0, 1, &ctx.entitySeedSet, 0, nullptr);
+          vkCmdPushConstants(ctx.cmd, ctx.entitySeedPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(seedPc), &seedPc);
+          vkCmdDraw(ctx.cmd, 3u, 1u, 0u, 0u);
+
+          // 2) Hardware-instanced draw of every entity mesh template batch
+          const float bandScaleY = static_cast<float>(cfg.height) / static_cast<float>(bandRows);
+          const float bandBiasY =
+              static_cast<float>(static_cast<int64_t>(cfg.height) - 2ll * static_cast<int64_t>(yOff) - static_cast<int64_t>(bandRows)) /
+              static_cast<float>(bandRows);
+          const EntityDrawPC drawPc{
+              {static_cast<float>(entityScene->originX - view.camera.x),
+               static_cast<float>(entityScene->originY - view.camera.y),
+               static_cast<float>(entityScene->originZ - view.camera.z)},
+              cfg.width,
+              bandScaleY,
+              bandBiasY,
+              bandRows,
+              viewFlags,
+          };
+          vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx.entityDrawPipeline);
+          vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx.entityDrawPipelineLayout, 0, 1, &ctx.entityDrawSet, 0, nullptr);
+          vkCmdPushConstants(ctx.cmd, ctx.entityDrawPipelineLayout,
+                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(drawPc), &drawPc);
+          const VkDeviceSize vOff = 0;
+          vkCmdBindVertexBuffers(ctx.cmd, 0, 1, &ctx.entityVertexBuffer.buffer, &vOff);
+          vkCmdBindIndexBuffer(ctx.cmd, ctx.entityIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+          for (const auto& batch : entityScene->batches) {
+            const auto& tpl = entityScene->templates[batch.templateId];
+            vkCmdDrawIndexed(ctx.cmd, tpl.indexCount, batch.instanceCount,
+                             tpl.indexOffset, static_cast<int32_t>(tpl.vertexOffset),
+                             batch.firstInstance);
+          }
+
+          vkCmdEndRendering(ctx.cmd);
+          vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, ctx.queryPool, 1);
+
+          cmdImageBarrier(ctx.cmd, ctx.entityResolveImg.image,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                          1, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+          VkBufferImageCopy imgToBuf{};
+          imgToBuf.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+          imgToBuf.imageSubresource.layerCount = 1;
+          imgToBuf.imageExtent = {cfg.width, bandRows, 1};
+          vkCmdCopyImageToBuffer(ctx.cmd, ctx.entityResolveImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 ctx.readbackBuffer.buffer, 1, &imgToBuf);
+          cmdBufferBarrier(ctx.cmd, ctx.readbackBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        } else {
+          vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
+
+          cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+          const VkBufferCopy copyRegion{0, 0, bandBytes};
+          vkCmdCopyBuffer(ctx.cmd, ctx.outPixelBuffer.buffer, ctx.readbackBuffer.buffer, 1, &copyRegion);
+          cmdBufferBarrier(ctx.cmd, ctx.readbackBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        }
 
         if (!ctx.submitAndWait(outError)) {
           return false;

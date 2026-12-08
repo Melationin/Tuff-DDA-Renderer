@@ -5,6 +5,9 @@
 #include <filesystem>
 #include <string>
 
+#include <vector>
+
+#include "entity_types.hpp"
 #include "model_baker.hpp"
 #include "vk_types.hpp"
 
@@ -23,6 +26,7 @@ struct StreamingLitematicMeta {
   double streamAndDecodeMs = 0.0;
   double mergeMs = 0.0;
   double peakRamMB = 0.0;
+  std::vector<SchematicEntity> entities;
 };
 
 // Streams a .litematic file directly from disk/gzip into paletted RaymarchWorldData
