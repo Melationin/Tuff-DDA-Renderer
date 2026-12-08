@@ -41,6 +41,21 @@ if(NOT DDA_USE_ZLIB_NG)
 endif()
 find_package(Threads REQUIRED)
 
+# Optional Intel Open Image Denoise (OIDN 2.x with CUDA GPU + CPU backends)
+set(DDA_USE_OIDN OFF)
+if(NOT DEFINED OIDN_ROOT)
+  if(EXISTS "F:/tuff_dda_render/third_party/oidn-2.5.1.x64.windows/include/OpenImageDenoise/oidn.h")
+    set(OIDN_ROOT "F:/tuff_dda_render/third_party/oidn-2.5.1.x64.windows")
+  endif()
+endif()
+if(DEFINED OIDN_ROOT AND
+   EXISTS "${OIDN_ROOT}/include/OpenImageDenoise/oidn.h" AND
+   EXISTS "${OIDN_ROOT}/lib/OpenImageDenoise.lib")
+  file(TO_CMAKE_PATH "${OIDN_ROOT}" DDA_OIDN_ROOT)
+  set(DDA_USE_OIDN ON)
+  message(STATUS "dda_renderer: enabling Intel OIDN neural denoiser (${DDA_OIDN_ROOT})")
+endif()
+
 # Compile GPU DDA + Path Tracer + Denoise/Resolve compute shaders
 set(DDA_SHADER_LIST
   raymarch_snapshot.comp
@@ -94,6 +109,11 @@ if(DDA_USE_ZLIB_NG)
   target_link_libraries(dda_renderer_lib PUBLIC "${DDA_ZLIB_NG_LIBRARY}")
 else()
   target_link_libraries(dda_renderer_lib PUBLIC ZLIB::ZLIB)
+endif()
+if(DDA_USE_OIDN)
+  target_include_directories(dda_renderer_lib SYSTEM PRIVATE "${DDA_OIDN_ROOT}/include")
+  target_compile_definitions(dda_renderer_lib PUBLIC TUFF_ENABLE_OIDN=1)
+  target_link_libraries(dda_renderer_lib PUBLIC "${DDA_OIDN_ROOT}/lib/OpenImageDenoise.lib")
 endif()
 target_link_libraries(dda_renderer_lib PUBLIC
   Threads::Threads

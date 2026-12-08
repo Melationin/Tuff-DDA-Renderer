@@ -1102,6 +1102,9 @@ void main() {
                 if (bounce == 0u && transSteps == 0 && gND.w == 0.0) {
                     // Store geometric normal & depth so specular/glass A-Trous respects block edges (gAlb.a stays 0!)
                     gND = vec4(gN, h.t);
+                    if (gAlb.a < 0.5) {
+                        gAlb.rgb = clamp(h.albedo, vec3(0.0), vec3(1.0));
+                    }
                 }
                 float f0 = (matClass == 2u) ? 0.025 : 0.045;
                 float F = f0 + (1.0 - f0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
@@ -1160,19 +1163,28 @@ void main() {
                     }
                     splitPrimaryDiffuse = true;
                 } else if (isEmissivePrim && gND.w == 0.0) {
-                    // Direct emissive light source: negative depth prevents any spatial blur bleeding!
-                    gND = vec4(0.0, 0.0, 0.0, -1.0);
+                    // Direct emissive light source: negative depth protects SVGF while preserving normal & albedo for OIDN!
+                    gND = vec4(N, -1.0);
+                    if (gAlb.a < 0.5) {
+                        gAlb.rgb = clamp(h.albedo, vec3(0.0), vec3(1.0));
+                    }
                 } else if (gND.w == 0.0) {
-                    // Metallic mirror surface: keep normal & depth for edge-aware specular denoise
+                    // Metallic mirror surface: keep normal, depth & albedo for edge-aware SVGF / OIDN
                     gND = vec4(N, h.t);
+                    if (gAlb.a < 0.5) {
+                        gAlb.rgb = clamp(h.albedo, vec3(0.0), vec3(1.0));
+                    }
                 }
-            } else if (bounce == 0u && transSteps > 0 && sampleIdx == 0u) {
-                // Behind glass/water: record the ACTUAL opaque surface's normal & total depth
-                // so specular/glass A-Trous respects building edges seen THROUGH glass!
+            } else if (bounce == 0u && transSteps > 0 && (sampleIdx == 0u || (gND.w > 0.0 && gND.w <= totalTransDist + 0.01))) {
+                // Behind glass/water: record the ACTUAL opaque surface's normal, total depth & tinted albedo
+                // so both SVGF and OIDN reconstruct 100% razor-sharp buildings seen THROUGH glass!
                 if (emission > 0.5) {
-                    gND = vec4(0.0, 0.0, 0.0, -1.0);
+                    gND = vec4(N, -1.0);
                 } else {
                     gND = vec4(N, totalTransDist + h.t);
+                }
+                if (gAlb.a < 0.5) {
+                    gAlb.rgb = clamp(throughput * h.albedo, vec3(0.0), vec3(1.0));
                 }
             }
 

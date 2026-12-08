@@ -52,11 +52,12 @@ void printUsage() {
             << "  --camera <x,y,z,yaw,pitch>    Manual camera override (yaw/pitch in radians)\n"
             << "  --time <0..1>                 Time of day (0.25=noon, 0.48=sunset, 0.75=night)\n"
             << "  --pathtrace, --pt             Enable GPU Monte Carlo Path Tracing (GI + PBR + shadows)\n"
-            << "  --spp <N>                     Path tracing samples per pixel (default: 32)\n"
+            << "  --spp <N>                     Path tracing samples per pixel (default: 48)\n"
             << "  --bounces <1..8>              Path tracing max indirect bounces (default: 4)\n"
             << "  --exposure <F>                Path tracing ACES exposure multiplier (default: 1.0)\n"
             << "  --sun <azDeg,elDeg>           Custom sun azimuth & elevation degrees (e.g. 135,28)\n"
-            << "  --no-denoise                  Disable edge-preserving A-Trous GI denoiser\n"
+            << "  --denoiser <oidn|svgf|none>   Path tracing denoiser (default: oidn neural GPU/CPU)\n"
+            << "  --no-denoise                  Disable denoiser (alias for --denoiser none)\n"
             << "  --max-ram <MB>                Memory budget in MB (default: 4096 = 4 GB, 0 = unlimited)\n"
             << "  -h, --help                    Show this help\n";
 }
@@ -226,8 +227,28 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
       opts.ptExposure = std::clamp(std::stof(utf8FromWide(v)), 0.05f, 16.0f);
+    } else if (arg == "--denoiser") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      std::string s = utf8FromWide(v);
+      for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (s == "oidn" || s == "ai" || s == "neural") {
+        opts.ptDenoise = true;
+        opts.ptDenoiser = dda::PtDenoiser::Oidn;
+      } else if (s == "svgf" || s == "atrous" || s == "a-trous") {
+        opts.ptDenoise = true;
+        opts.ptDenoiser = dda::PtDenoiser::Svgf;
+      } else if (s == "none" || s == "off" || s == "raw") {
+        opts.ptDenoise = false;
+        opts.ptDenoiser = dda::PtDenoiser::None;
+      } else {
+        err = "Invalid --denoiser (expected oidn|svgf|none): " + s;
+        freeArgs();
+        return false;
+      }
     } else if (arg == "--no-denoise") {
       opts.ptDenoise = false;
+      opts.ptDenoiser = dda::PtDenoiser::None;
     } else if (arg == "--sun") {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
@@ -328,7 +349,9 @@ int main() {
             << "Backend     : " << res.deviceName
             << (opts.pathTrace ? (" [PathTrace " + std::to_string(opts.ptSpp) + " spp, " +
                                   std::to_string(opts.ptBounces) + " bounces" +
-                                  (opts.ptDenoise ? ", A-Trous]" : ", raw]"))
+                                  ((!opts.ptDenoise || opts.ptDenoiser == dda::PtDenoiser::None)
+                                       ? ", raw]"
+                                       : ((opts.ptDenoiser == dda::PtDenoiser::Oidn) ? ", OIDN+RIS]" : ", SVGF+RIS]")))
                                : "")
             << "\n"
             << "Output      : " << res.width << "x" << res.height

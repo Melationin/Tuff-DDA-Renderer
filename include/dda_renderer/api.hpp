@@ -13,6 +13,12 @@ enum class Backend : uint8_t {
   Cpu = 1, // Pure-CPU multi-threaded DDA (zero Vulkan / zero GPU / 0 MB VRAM)
 };
 
+enum class PtDenoiser : uint8_t {
+  Oidn = 0, // Intel Open Image Denoise neural network (CUDA GPU / CPU fallback)
+  Svgf = 1, // Variance-guided edge-preserving A-Trous wavelet denoiser (Vulkan Compute)
+  None = 2, // Raw Monte Carlo HDR (no denoiser)
+};
+
 struct CameraOverride {
   double x = 0.0;
   double y = 0.0;
@@ -43,9 +49,10 @@ struct RenderOptions {
   int32_t sliceMaxY = 384;
   float timeOfDay = 0.25f;                  // 0.25 = bright noon, 0.0/0.48 = golden hour, 0.75 = night
   bool pathTrace = false;                   // Enable physically based GPU Monte Carlo Path Tracing
-  uint32_t ptSpp = 32;                      // Path tracing samples per pixel (e.g. 16..256)
+  uint32_t ptSpp = 48;                      // Path tracing samples per pixel (default: 48)
   uint32_t ptBounces = 4;                   // Max indirect bounces (1..8)
-  bool ptDenoise = true;                    // Edge-preserving A-Trous GI denoiser (preserves pixel art)
+  bool ptDenoise = true;                    // Enable denoiser (false overrides ptDenoiser to None)
+  PtDenoiser ptDenoiser = PtDenoiser::Oidn; // OIDN neural denoiser (default) or SVGF A-Trous
   float ptExposure = 1.0f;                  // Filmic exposure multiplier
   bool customSun = false;                   // Override sun direction from timeOfDay
   float sunAzimuthDeg = 135.0f;             // Custom sun azimuth in degrees

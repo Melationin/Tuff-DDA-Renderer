@@ -792,7 +792,8 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
   snapCfg.pathTrace = opts.pathTrace;
   snapCfg.ptSpp = std::max(1u, opts.ptSpp);
   snapCfg.ptBounces = std::clamp(opts.ptBounces, 1u, 8u);
-  snapCfg.ptDenoise = opts.ptDenoise;
+  snapCfg.ptDenoise = opts.ptDenoise && (opts.ptDenoiser != PtDenoiser::None);
+  snapCfg.ptDenoiserMode = snapCfg.ptDenoise ? static_cast<uint32_t>(opts.ptDenoiser) : 2u;
   snapCfg.ptExposure = std::max(0.05f, opts.ptExposure);
   snapCfg.customSun = opts.customSun;
   snapCfg.sunAzimuthDeg = opts.sunAzimuthDeg;

@@ -29,9 +29,10 @@ struct HeadlessSnapshotConfig {
   bool enableSunShadow = false;
   bool volumetricTranslucent = false;
   bool pathTrace = false;
-  uint32_t ptSpp = 32;
+  uint32_t ptSpp = 48;
   uint32_t ptBounces = 4;
   bool ptDenoise = true;
+  uint32_t ptDenoiserMode = 0; // 0 = OIDN (neural, fallback SVGF), 1 = SVGF A-Trous, 2 = None
   float ptExposure = 1.0f;
   bool customSun = false;
   float sunAzimuthDeg = 135.0f;

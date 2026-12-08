@@ -185,6 +185,17 @@ void main() {
         return;
     }
 
+    // ---- Mode 3: Linear HDR beauty radiance export for Intel OIDN (no spatial blur, no tone map) ----
+    if (pc.mode == 3u) {
+        vec3 diffMean = inBuf[idx].rgb * pc.invTotalSpp;
+        vec3 specMean = specBuf[idx].rgb * pc.invTotalSpp;
+        vec4 albAccum = gbufAlbedo[idx];
+        vec3 primAlb  = (albAccum.a > 0.5) ? (albAccum.rgb / albAccum.a) : vec3(0.0);
+        vec3 hdr      = max(diffMean * primAlb + specMean, vec3(0.0));
+        outBuf[idx]   = vec4(hdr, 1.0);
+        return;
+    }
+
     // ---- Mode 1: Final Recombine + Exposure + ACES Filmic Tone Mapping + sRGB ----
     bool rawNoDenoise = (pc.flags & 2u) != 0u;
     float scale = rawNoDenoise ? pc.invTotalSpp : 1.0;

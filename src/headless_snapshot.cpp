@@ -24,7 +24,12 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <thread>
 #include <vector>
+
+#if defined(TUFF_ENABLE_OIDN)
+#include <OpenImageDenoise/oidn.h>
+#endif
 
 namespace tuff::vkc {
 namespace {
@@ -606,6 +611,7 @@ struct HeadlessCtx {
   AllocatedBuffer ptGbufNormDepth;
   AllocatedBuffer ptEmissiveLightBuf;
   AllocatedBuffer ptEmissiveCellBuf;
+  AllocatedBuffer ptOidnReadback;
 
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
   VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
@@ -658,6 +664,7 @@ struct HeadlessCtx {
 
     destroyImg(blockTexImage);
     destroyImg(lightmapImage);
+    destroyBuf(ptOidnReadback);
     destroyBuf(ptEmissiveCellBuf);
     destroyBuf(ptEmissiveLightBuf);
     destroyBuf(ptGbufNormDepth);
@@ -1579,6 +1586,126 @@ struct HeadlessCtx {
   }
 };
 
+#if defined(TUFF_ENABLE_OIDN)
+struct OidnSession {
+  OIDNDevice device = nullptr;
+  OIDNBuffer colorBuf = nullptr;
+  OIDNBuffer albedoBuf = nullptr;
+  OIDNBuffer normalBuf = nullptr;
+  OIDNFilter filter = nullptr;
+  float* colorPtr = nullptr;
+  float* albedoPtr = nullptr;
+  float* normalPtr = nullptr;
+  std::string deviceLabel;
+  uint32_t width = 0;
+  uint32_t height = 0;
+
+  bool init(uint32_t w, uint32_t h, std::string& outError) {
+    release();
+    width = w;
+    height = h;
+    const size_t pxCount = size_t(w) * size_t(h);
+    const size_t imgBytes = pxCount * 3u * sizeof(float);
+
+    auto tryCreate = [&](OIDNDeviceType dtype, const char* fallbackName) -> bool {
+      OIDNDevice dev = oidnNewDevice(dtype);
+      if (!dev) return false;
+      oidnCommitDevice(dev);
+      const char* errMsg = nullptr;
+      if (oidnGetDeviceError(dev, &errMsg) != OIDN_ERROR_NONE) {
+        oidnReleaseDevice(dev);
+        return false;
+      }
+
+      // Use HOST storage (CUDA pinned memory on GPU, aligned RAM on CPU) so 16K/32K never OOMs 8 GB VRAM!
+      OIDNBuffer cBuf = oidnNewBufferWithStorage(dev, imgBytes, OIDN_STORAGE_HOST);
+      OIDNBuffer aBuf = oidnNewBufferWithStorage(dev, imgBytes, OIDN_STORAGE_HOST);
+      OIDNBuffer nBuf = oidnNewBufferWithStorage(dev, imgBytes, OIDN_STORAGE_HOST);
+      if (!cBuf || !aBuf || !nBuf || oidnGetDeviceError(dev, &errMsg) != OIDN_ERROR_NONE) {
+        if (nBuf) oidnReleaseBuffer(nBuf);
+        if (aBuf) oidnReleaseBuffer(aBuf);
+        if (cBuf) oidnReleaseBuffer(cBuf);
+        oidnReleaseDevice(dev);
+        return false;
+      }
+
+      OIDNFilter flt = oidnNewFilter(dev, "RT");
+      if (!flt) {
+        oidnReleaseBuffer(nBuf);
+        oidnReleaseBuffer(aBuf);
+        oidnReleaseBuffer(cBuf);
+        oidnReleaseDevice(dev);
+        return false;
+      }
+      oidnSetFilterImage(flt, "color",  cBuf, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
+      oidnSetFilterImage(flt, "albedo", aBuf, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
+      oidnSetFilterImage(flt, "normal", nBuf, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
+      oidnSetFilterImage(flt, "output", cBuf, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
+      oidnSetFilterBool(flt, "hdr", true);
+      oidnSetFilterBool(flt, "cleanAux", true);
+      oidnSetFilterInt(flt, "quality", OIDN_QUALITY_HIGH);
+      if (dtype == OIDN_DEVICE_TYPE_CUDA) {
+        oidnSetFilterInt(flt, "maxMemoryMB", 2048);
+      }
+      oidnCommitFilter(flt);
+      if (oidnGetDeviceError(dev, &errMsg) != OIDN_ERROR_NONE) {
+        oidnReleaseFilter(flt);
+        oidnReleaseBuffer(nBuf);
+        oidnReleaseBuffer(aBuf);
+        oidnReleaseBuffer(cBuf);
+        oidnReleaseDevice(dev);
+        return false;
+      }
+
+      device = dev;
+      colorBuf = cBuf;
+      albedoBuf = aBuf;
+      normalBuf = nBuf;
+      filter = flt;
+      colorPtr = static_cast<float*>(oidnGetBufferData(colorBuf));
+      albedoPtr = static_cast<float*>(oidnGetBufferData(albedoBuf));
+      normalPtr = static_cast<float*>(oidnGetBufferData(normalBuf));
+      deviceLabel = fallbackName;
+      return (colorPtr && albedoPtr && normalPtr);
+    };
+
+    if (oidnIsCUDADeviceSupported(0) && tryCreate(OIDN_DEVICE_TYPE_CUDA, "OIDN 2.5 CUDA (GPU)")) {
+      return true;
+    }
+    if (oidnIsCPUDeviceSupported() && tryCreate(OIDN_DEVICE_TYPE_CPU, "OIDN 2.5 CPU")) {
+      return true;
+    }
+    outError = "Failed to initialize Intel OIDN (neither CUDA nor CPU backend available).";
+    return false;
+  }
+
+  bool execute(double& outMs, std::string& outError) {
+    const auto t0 = std::chrono::steady_clock::now();
+    oidnExecuteFilter(filter);
+    oidnSyncDevice(device);
+    const char* errMsg = nullptr;
+    const OIDNError err = oidnGetDeviceError(device, &errMsg);
+    outMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (err != OIDN_ERROR_NONE) {
+      outError = std::string("OIDN execute failed: ") + (errMsg ? errMsg : "unknown error");
+      return false;
+    }
+    return true;
+  }
+
+  void release() {
+    if (filter) { oidnReleaseFilter(filter); filter = nullptr; }
+    if (normalBuf) { oidnReleaseBuffer(normalBuf); normalBuf = nullptr; }
+    if (albedoBuf) { oidnReleaseBuffer(albedoBuf); albedoBuf = nullptr; }
+    if (colorBuf) { oidnReleaseBuffer(colorBuf); colorBuf = nullptr; }
+    if (device) { oidnReleaseDevice(device); device = nullptr; }
+    colorPtr = albedoPtr = normalPtr = nullptr;
+  }
+
+  ~OidnSession() { release(); }
+};
+#endif
+
 } // namespace
 
 bool runHeadlessRaymarchSnapshots(
@@ -1685,15 +1812,41 @@ bool runHeadlessRaymarchSnapshots(
     return false;
   }
 
+  bool useOidn = false;
+#if defined(TUFF_ENABLE_OIDN)
+  OidnSession oidn;
+  if (cfg.pathTrace && cfg.ptDenoise && cfg.ptDenoiserMode == 0u) {
+    std::string oidnErr;
+    if (oidn.init(cfg.width, cfg.height, oidnErr)) {
+      useOidn = true;
+      std::printf("[PathTrace] Neural denoiser ready: %s (%ux%u full-frame HDR+Albedo+Normal)\n",
+                  oidn.deviceLabel.c_str(), cfg.width, cfg.height);
+    } else {
+      std::printf("[PathTrace] Warning: %s -- falling back to SVGF A-Trous denoiser.\n", oidnErr.c_str());
+    }
+  }
+#endif
+
   if (cfg.pathTrace) {
     const VkDeviceSize vec4BandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 16ull;
+    const VkBufferUsageFlags srcStorage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                          (useOidn ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u);
     if (!ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffA, outError) ||
-        !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffB, outError) ||
+        !ctx.createBuffer(vec4BandBytes, srcStorage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffB, outError) ||
         !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptSpecEmiss, outError) ||
         !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptSpecB, outError) ||
-        !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufAlbedo, outError) ||
-        !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufNormDepth, outError)) {
+        !ctx.createBuffer(vec4BandBytes, srcStorage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufAlbedo, outError) ||
+        !ctx.createBuffer(vec4BandBytes, srcStorage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufNormDepth, outError)) {
       return false;
+    }
+    if (useOidn) {
+      if (!ctx.createBuffer(vec4BandBytes * 3ull,
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VMA_MEMORY_USAGE_AUTO,
+                            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                            ctx.ptOidnReadback, outError)) {
+        return false;
+      }
     }
     if (!ctx.createPathTracePipelines(cfg.shaderDir, outError)) {
       return false;
@@ -1900,6 +2053,82 @@ bool runHeadlessRaymarchSnapshots(
           }
         };
 
+        if (useOidn) {
+#if defined(TUFF_ENABLE_OIDN)
+          // Export pure linear HDR beauty -> ptDiffB (Mode 3) and read back beauty + albedo + normal into OIDN full-frame buffers
+          dispatchResolve(ctx.ptResolveSetA2B, VK_NULL_HANDLE, 3u, 1u, 0u);
+          vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
+
+          const VkDeviceSize bandVec4Bytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandRows) * 16ull;
+          cmdBufferBarrier(ctx.cmd, ctx.ptDiffB.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+          cmdBufferBarrier(ctx.cmd, ctx.ptGbufAlbedo.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+          cmdBufferBarrier(ctx.cmd, ctx.ptGbufNormDepth.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+          const VkBufferCopy c0{0, 0, bandVec4Bytes};
+          const VkBufferCopy c1{0, bandVec4Bytes, bandVec4Bytes};
+          const VkBufferCopy c2{0, bandVec4Bytes * 2ull, bandVec4Bytes};
+          vkCmdCopyBuffer(ctx.cmd, ctx.ptDiffB.buffer, ctx.ptOidnReadback.buffer, 1, &c0);
+          vkCmdCopyBuffer(ctx.cmd, ctx.ptGbufAlbedo.buffer, ctx.ptOidnReadback.buffer, 1, &c1);
+          vkCmdCopyBuffer(ctx.cmd, ctx.ptGbufNormDepth.buffer, ctx.ptOidnReadback.buffer, 1, &c2);
+          cmdBufferBarrier(ctx.cmd, ctx.ptOidnReadback.buffer,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+          if (!ctx.submitAndWait(outError)) return false;
+
+          uint64_t ts[2]{};
+          if (vkGetQueryPoolResults(ctx.device, ctx.queryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            gpuMs += static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx.timestampPeriodNs) * 1e-6;
+          }
+
+          vmaInvalidateAllocation(ctx.allocator, ctx.ptOidnReadback.allocation, 0, bandVec4Bytes * 3ull);
+          const float* srcBase = static_cast<const float*>(ctx.ptOidnReadback.info.pMappedData);
+          const size_t bandPxCount = size_t(cfg.width) * size_t(bandRows);
+          const float* srcCol = srcBase;
+          const float* srcAlb = srcBase + bandPxCount * 4u;
+          const float* srcNrm = srcBase + bandPxCount * 8u;
+          const size_t dstBasePx = size_t(yOff) * size_t(cfg.width);
+          float* dstCol = oidn.colorPtr + dstBasePx * 3u;
+          float* dstAlb = oidn.albedoPtr + dstBasePx * 3u;
+          float* dstNrm = oidn.normalPtr + dstBasePx * 3u;
+          for (size_t i = 0; i < bandPxCount; ++i) {
+            const float* c4 = srcCol + i * 4u;
+            dstCol[i * 3u + 0u] = c4[0];
+            dstCol[i * 3u + 1u] = c4[1];
+            dstCol[i * 3u + 2u] = c4[2];
+
+            const float* a4 = srcAlb + i * 4u;
+            if (a4[3] > 0.5f) {
+              const float invA = 1.0f / a4[3];
+              dstAlb[i * 3u + 0u] = std::clamp(a4[0] * invA, 0.0f, 1.0f);
+              dstAlb[i * 3u + 1u] = std::clamp(a4[1] * invA, 0.0f, 1.0f);
+              dstAlb[i * 3u + 2u] = std::clamp(a4[2] * invA, 0.0f, 1.0f);
+            } else {
+              dstAlb[i * 3u + 0u] = std::clamp(a4[0], 0.0f, 1.0f);
+              dstAlb[i * 3u + 1u] = std::clamp(a4[1], 0.0f, 1.0f);
+              dstAlb[i * 3u + 2u] = std::clamp(a4[2], 0.0f, 1.0f);
+            }
+
+            const float* n4 = srcNrm + i * 4u;
+            dstNrm[i * 3u + 0u] = n4[0];
+            dstNrm[i * 3u + 1u] = n4[1];
+            dstNrm[i * 3u + 2u] = n4[2];
+          }
+          if (totalBands > 4u && (bandIndex == 1u || bandIndex == totalBands || (bandIndex % 4u) == 0u)) {
+            std::printf("[PathTrace] Band %u/%u (rows %u..%u) elapsed GPU %.1f s\n",
+                        bandIndex, totalBands, yOff, yOff + bandRows - 1u, gpuMs * 1e-3);
+            std::fflush(stdout);
+          }
+          continue;
+#endif
+        }
+
         if (cfg.ptDenoise) {
           // 1. Diffuse channel: Pre-pass (A->B) + 5 variance-guided A-Trous passes (1,2,4,8,16 -> lands back in A!)
           dispatchResolve(ctx.ptResolveSetA2B, ctx.ptDiffB.buffer, 2u, 1u, 0u);
@@ -1910,9 +2139,7 @@ bool runHeadlessRaymarchSnapshots(
                             bToA ? ctx.ptDiffA.buffer : ctx.ptDiffB.buffer,
                             0u, diffSteps[pass], 0u);
           }
-          // 2. Specular/Glass channel: Pre-pass (A->B) + 2 tight RGB-aware A-Trous passes (1,2 -> wait: odd count lands in A!)
-          // Note: Pre-pass writes A->B, so 1 pass (B->A) or 3 passes (B->A->B->A) lands in SpecA.
-          // Use 1 tight step=1 pass (B->A) to keep behind-glass buildings & mirror reflections 100% razor-sharp!
+          // 2. Specular/Glass channel: Pre-pass (A->B) + 1 tight RGB-aware A-Trous pass (B->A)
           dispatchResolve(ctx.ptResolveSpecA2B, ctx.ptSpecB.buffer, 2u, 1u, 1u);
           dispatchResolve(ctx.ptResolveSpecB2A, ctx.ptSpecEmiss.buffer, 0u, 1u, 1u);
         }
@@ -1993,6 +2220,65 @@ bool runHeadlessRaymarchSnapshots(
       }
     }
 
+    double oidnMs = 0.0;
+    if (useOidn) {
+#if defined(TUFF_ENABLE_OIDN)
+      std::printf("[PathTrace] Running %s on %ux%u HDR+Albedo+Normal...\n",
+                  oidn.deviceLabel.c_str(), cfg.width, cfg.height);
+      std::fflush(stdout);
+      if (!oidn.execute(oidnMs, outError)) {
+        return false;
+      }
+      std::printf("[PathTrace] %s completed in %.2f ms\n", oidn.deviceLabel.c_str(), oidnMs);
+      std::fflush(stdout);
+      gpuMs += oidnMs;
+
+      // Multi-threaded ACES Filmic tone mapping + sRGB gamma -> streaming PNG writer
+      const uint32_t kChunkRows = 256u;
+      std::vector<uint8_t> rgbaChunk(size_t(cfg.width) * size_t(std::min(kChunkRows, cfg.height)) * 4u);
+      const unsigned int nThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+      const float exposure = cfg.ptExposure;
+      auto acesGammaByte = [exposure](float v) -> uint8_t {
+        if (!std::isfinite(v) || v <= 0.0f) return 0u;
+        const float x = v * exposure;
+        constexpr float a = 2.51f, b = 0.03f, c = 2.43f, d = 0.59f, e = 0.14f;
+        const float mapped = std::clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
+        const float srgb = std::pow(mapped, 1.0f / 2.2f);
+        return static_cast<uint8_t>(std::clamp(srgb * 255.0f + 0.5f, 0.0f, 255.0f));
+      };
+
+      const auto tmStart = std::chrono::steady_clock::now();
+      for (uint32_t yOff = 0u; yOff < cfg.height; yOff += kChunkRows) {
+        const uint32_t rows = std::min(kChunkRows, cfg.height - yOff);
+        const uint32_t activeThreads = std::min<uint32_t>(nThreads, rows);
+        std::vector<std::thread> workers;
+        workers.reserve(activeThreads);
+        for (uint32_t ti = 0u; ti < activeThreads; ++ti) {
+          const uint32_t r0 = (rows * ti) / activeThreads;
+          const uint32_t r1 = (rows * (ti + 1u)) / activeThreads;
+          workers.emplace_back([&, r0, r1]() {
+            for (uint32_t r = r0; r < r1; ++r) {
+              const float* srcRow = oidn.colorPtr + (size_t(yOff + r) * size_t(cfg.width)) * 3u;
+              uint8_t* dstRow = rgbaChunk.data() + (size_t(r) * size_t(cfg.width)) * 4u;
+              for (uint32_t x = 0u; x < cfg.width; ++x) {
+                dstRow[x * 4u + 0u] = acesGammaByte(srcRow[x * 3u + 0u]);
+                dstRow[x * 4u + 1u] = acesGammaByte(srcRow[x * 3u + 1u]);
+                dstRow[x * 4u + 2u] = acesGammaByte(srcRow[x * 3u + 2u]);
+                dstRow[x * 4u + 3u] = 255u;
+              }
+            }
+          });
+        }
+        for (auto& w : workers) w.join();
+        if (!imgWriter.writeBandRgba(rgbaChunk.data(), rows)) {
+          outError = "Failed to write OIDN snapshot PNG band: " + view.outputPath.string();
+          return false;
+        }
+      }
+      saveMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tmStart).count();
+#endif
+    }
+
     const auto finStart = std::chrono::steady_clock::now();
     const bool finOk = imgWriter.finish();
     const auto finEnd = std::chrono::steady_clock::now();
@@ -2007,9 +2293,10 @@ bool runHeadlessRaymarchSnapshots(
 
     const std::string tag = view.label.empty() ? ("View " + std::to_string(vi + 1)) : view.label;
     if (cfg.pathTrace) {
-      std::printf("[PathTrace] [%s] %ux%u (%u spp, %u bounces%s): GPU %.2f ms, PNG save %.2f ms -> %s\n",
+      const char* dnTag = useOidn ? ", OIDN+RIS" : (cfg.ptDenoise ? ", SVGF+RIS" : ", RIS");
+      std::printf("[PathTrace] [%s] %ux%u (%u spp, %u bounces%s): GPU %.2f ms (OIDN %.2f ms), PNG save %.2f ms -> %s\n",
                   tag.c_str(), cfg.width, cfg.height, cfg.ptSpp, cfg.ptBounces,
-                  cfg.ptDenoise ? ", SVGF+RIS" : ", RIS", gpuMs, saveMs, view.outputPath.string().c_str());
+                  dnTag, gpuMs, oidnMs, saveMs, view.outputPath.string().c_str());
     } else {
       std::printf("[HeadlessSnapshot] [%s] %ux%u (%ux%u SSAA): GPU %.2f ms, PNG save %.2f ms -> %s\n",
                   tag.c_str(), cfg.width, cfg.height, clampedSsaa, clampedSsaa,
