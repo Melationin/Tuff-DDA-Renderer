@@ -209,6 +209,38 @@ vec2 computeFaceUv(uint dir, vec3 pLocal) {
     return vec2(1.0 - pLocal.x, 1.0 - pLocal.y);
 }
 
+vec3 srgbToLinear(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+vec3 linearToSrgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+// Analytical Sharp Bilinear pixel-art anti-aliasing:
+// Preserves 100% crisp Minecraft texel interiors while smoothly anti-aliasing diagonal texel
+// boundaries over exactly 1 screen sample width, and seamlessly transitions to hardware
+// trilinear + 16x anisotropic mipmapping under minification (fw >= 1.0).
+vec4 sampleSharpBlockTex(uint texLayer, vec2 uv, vec2 dUdx, vec2 dUdy) {
+    vec2 texSize = vec2(textureSize(uBlockTex, 0).xy);
+    vec2 tc = uv * texSize;
+    vec2 dTcDx = dUdx * texSize;
+    vec2 dTcDy = dUdy * texSize;
+    vec2 fw = clamp(sqrt(dTcDx * dTcDx + dTcDy * dTcDy), vec2(1e-4), vec2(1.0));
+    vec2 p = tc - 0.5;
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 fSharp = clamp((f - 0.5) / fw + 0.5, 0.0, 1.0);
+    vec2 uvSharp = (i + fSharp + 0.5) / texSize;
+    vec2 halfTexel = 0.5 / texSize;
+    vec2 clampedUv = clamp(uvSharp, halfTexel, 1.0 - halfTexel);
+    bvec2 inUnit = bvec2(uv.x >= 0.0 && uv.x <= 1.0, uv.y >= 0.0 && uv.y <= 1.0);
+    vec2 finalUv = mix(uvSharp, clampedUv, vec2(inUnit));
+    return textureGrad(uBlockTex, vec3(finalUv, float(texLayer)), dUdx, dUdy);
+}
+
 vec4 samplePlaneTexGrad(uint texLayer, vec2 uv, vec3 N, vec3 U, vec3 V, float tHit,
                         vec3 rd, vec3 rdDx, vec3 rdDy, vec2 uvScale) {
     float rdn = dot(rd, N);
@@ -218,7 +250,7 @@ vec4 samplePlaneTexGrad(uint texLayer, vec2 uv, vec3 N, vec3 U, vec3 V, float tH
     vec3 dpDy = distScale * (rdDy - rd * (dot(rdDy, N) / denom));
     vec2 dUdx = clamp(vec2(dot(dpDx, U), dot(dpDx, V)) * uvScale, vec2(-8.0), vec2(8.0));
     vec2 dUdy = clamp(vec2(dot(dpDy, U), dot(dpDy, V)) * uvScale, vec2(-8.0), vec2(8.0));
-    return textureGrad(uBlockTex, vec3(uv, float(texLayer)), dUdx, dUdy);
+    return sampleSharpBlockTex(texLayer, uv, dUdx, dUdy);
 }
 
 vec4 sampleBlockTexGrad(uint texLayer, vec2 uv, uint dir, float tHit,
@@ -482,7 +514,7 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
             vec2 dUvDb = uv3 - uv0;
             vec2 dUdx = clamp(dUvDa * dot(dpDx, gradA) + dUvDb * dot(dpDx, gradB), vec2(-8.0), vec2(8.0));
             vec2 dUdy = clamp(dUvDa * dot(dpDy, gradA) + dUvDb * dot(dpDy, gradB), vec2(-8.0), vec2(8.0));
-            vec4 tex = textureGrad(uBlockTex, vec3(uv, float(q.texLayer)), dUdx, dUdy);
+            vec4 tex = sampleSharpBlockTex(q.texLayer, uv, dUdx, dUdy);
 
             uint rPass = (qMeta >> 6u) & 3u;
             bool isCutout = (rPass == 1u);
@@ -1261,7 +1293,7 @@ void main() {
     if (pc.ssaa <= 1u) {
         vec2 uv = (vec2(float(px), float(py)) + vec2(0.5)) * invRes;
         float sOpZ, sTrZ; vec4 sTrOv;
-        rgbSum = traceSample(uv, 1.0, sOpZ, sTrZ, sTrOv);
+        rgbSum = srgbToLinear(traceSample(uv, 1.0, sOpZ, sTrZ, sTrOv));
         bestOpaqueZ = sOpZ;
         bestTransZ = sTrZ;
         transOverlaySum = sTrOv;
@@ -1276,7 +1308,7 @@ void main() {
         for (int i = 0; i < 4; ++i) {
             vec2 uv = (vec2(float(px), float(py)) + rgss4[i]) * invRes;
             float sOpZ, sTrZ; vec4 sTrOv;
-            rgbSum += traceSample(uv, 0.5, sOpZ, sTrZ, sTrOv);
+            rgbSum += srgbToLinear(traceSample(uv, 0.5, sOpZ, sTrZ, sTrOv));
             bestOpaqueZ = max(bestOpaqueZ, sOpZ);
             bestTransZ = max(bestTransZ, sTrZ);
             transOverlaySum += sTrOv;
@@ -1288,7 +1320,7 @@ void main() {
                 vec2 sub = vec2((float(sx) + 0.5) * 0.25, (float(sy) + 0.5) * 0.25);
                 vec2 uv = (vec2(float(px), float(py)) + sub) * invRes;
                 float sOpZ, sTrZ; vec4 sTrOv;
-                rgbSum += traceSample(uv, 0.25, sOpZ, sTrZ, sTrOv);
+                rgbSum += srgbToLinear(traceSample(uv, 0.25, sOpZ, sTrZ, sTrOv));
                 bestOpaqueZ = max(bestOpaqueZ, sOpZ);
                 bestTransZ = max(bestTransZ, sTrZ);
                 transOverlaySum += sTrOv;
@@ -1298,7 +1330,7 @@ void main() {
     }
 
     uint outIdx = gl_GlobalInvocationID.y * pc.width + px;
-    vec3 avgRgb = clamp(rgbSum / sampleCount, 0.0, 1.0);
+    vec3 avgRgb = clamp(linearToSrgb(rgbSum / sampleCount), 0.0, 1.0);
     outRgba[outIdx] = packUnorm4x8(vec4(avgRgb, 1.0));
     if ((pc.flags & 16u) != 0u) {
         vec4 avgTrans = clamp(transOverlaySum / sampleCount, 0.0, 1.0);

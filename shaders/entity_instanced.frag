@@ -102,5 +102,7 @@ void main() {
         lit = glass.rgb + glass.a * lit;
     }
 
-    outColor = vec4(clamp(lit, 0.0, 1.0), 1.0);
+    vec3 c = clamp(lit, 0.0, 1.0);
+    vec3 lin = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+    outColor = vec4(lin, 1.0);
 }

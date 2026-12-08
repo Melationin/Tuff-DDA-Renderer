@@ -716,6 +716,7 @@ struct HeadlessCtx {
 
   AllocatedImage blockTexImage;
   VkSampler blockTexSampler = VK_NULL_HANDLE;
+  VkSampler ddaBlockTexSampler = VK_NULL_HANDLE;
   AllocatedImage lightmapImage;
   VkSampler lightmapSampler = VK_NULL_HANDLE;
 
@@ -815,6 +816,7 @@ struct HeadlessCtx {
       if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
       if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
       if (blockTexSampler != VK_NULL_HANDLE) vkDestroySampler(device, blockTexSampler, nullptr);
+      if (ddaBlockTexSampler != VK_NULL_HANDLE) vkDestroySampler(device, ddaBlockTexSampler, nullptr);
       if (lightmapSampler != VK_NULL_HANDLE) vkDestroySampler(device, lightmapSampler, nullptr);
       if (queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, queryPool, nullptr);
       if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
@@ -1421,6 +1423,15 @@ struct HeadlessCtx {
       return false;
     }
 
+    // Dedicated linear-magnification sampler for DDA analytical Sharp Bilinear pixel-art AA
+    VkSamplerCreateInfo ddaSci = sci;
+    ddaSci.magFilter = VK_FILTER_LINEAR;
+    res = vkCreateSampler(device, &ddaSci, nullptr, &ddaBlockTexSampler);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateSampler(ddaBlockTextures) failed: " + vkResultStr(res);
+      return false;
+    }
+
     VkSamplerCreateInfo lsci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     lsci.magFilter = VK_FILTER_LINEAR;
     lsci.minFilter = VK_FILTER_LINEAR;
@@ -1535,7 +1546,7 @@ struct HeadlessCtx {
     const VkDescriptorBufferInfo voxelInfo{raymarchVoxelBuffer.buffer, 0, raymarchVoxelBuffer.size};
     const VkDescriptorBufferInfo blockInfo{blockInfoBuffer.buffer, 0, blockInfoBuffer.size};
     const VkDescriptorBufferInfo boxInfo{raymarchBoxBuffer.buffer, 0, raymarchBoxBuffer.size};
-    const VkDescriptorImageInfo texInfo{blockTexSampler, blockTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo texInfo{ddaBlockTexSampler, blockTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo lmInfo{lightmapSampler, lightmapImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorBufferInfo lightInfo{raymarchLightBuffer.buffer, 0, raymarchLightBuffer.size};
     const VkDescriptorBufferInfo outInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
@@ -1722,11 +1733,11 @@ struct HeadlessCtx {
       return true;
     };
 
-    if (!createAttachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+    if (!createAttachment(VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_4_BIT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, entityColorMsaa) ||
         !createAttachment(VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, entityDepthMsaa) ||
-        !createAttachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+        !createAttachment(VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_1_BIT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                           VK_IMAGE_ASPECT_COLOR_BIT, entityResolveImg)) {
       return false;
@@ -1806,7 +1817,7 @@ struct HeadlessCtx {
       dyn.dynamicStateCount = 2;
       dyn.pDynamicStates = dynStates;
 
-      const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+      const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_SRGB;
       VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
       rci.colorAttachmentCount = 1;
       rci.pColorAttachmentFormats = &colorFmt;
@@ -1912,7 +1923,7 @@ struct HeadlessCtx {
       dyn.dynamicStateCount = 2;
       dyn.pDynamicStates = dynStates;
 
-      const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+      const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_SRGB;
       VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
       rci.colorAttachmentCount = 1;
       rci.pColorAttachmentFormats = &colorFmt;
