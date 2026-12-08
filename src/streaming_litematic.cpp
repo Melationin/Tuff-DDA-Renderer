@@ -352,6 +352,28 @@ private:
     return true;
   }
 
+  bool refillInputKeep(size_t keepBytes) {
+    if (keepBytes > 0 && zs_.next_in != nullptr) {
+      std::memmove(inBuf_.data(), zs_.next_in, keepBytes);
+    }
+    if (fileEof_) {
+      inAvail_ = keepBytes;
+      zs_.next_in = zInPtr(inBuf_.data());
+      zs_.avail_in = static_cast<ZAvail>(keepBytes);
+      return keepBytes > 0;
+    }
+    const size_t space = inBuf_.size() - keepBytes;
+    ifs_.read(reinterpret_cast<char*>(inBuf_.data() + keepBytes), static_cast<std::streamsize>(space));
+    const size_t got = static_cast<size_t>(ifs_.gcount());
+    if (got == 0) {
+      fileEof_ = true;
+    }
+    inAvail_ = keepBytes + got;
+    zs_.next_in = zInPtr(inBuf_.data());
+    zs_.avail_in = static_cast<ZAvail>(inAvail_);
+    return inAvail_ > 0;
+  }
+
   size_t readDirect(uint8_t* dst, size_t maxBytes) {
     if (!isCompressed_) {
       if (fileEof_) return 0;
@@ -376,6 +398,16 @@ private:
       const int ret = zInflate(&zs_, flush);
       const size_t produced = static_cast<size_t>(cap - zs_.avail_out);
       if (ret == Z_STREAM_END) {
+        // RFC 1952 multi-member (concatenated) gzip stream support (e.g. pigz / chunked gzip writers).
+        if (zs_.avail_in < 2u && !fileEof_) {
+          refillInputKeep(static_cast<size_t>(zs_.avail_in));
+        }
+        if (zs_.avail_in >= 2u &&
+            zs_.next_in[0] == 0x1Fu && zs_.next_in[1] == 0x8Bu &&
+            zInflateReset(&zs_) == Z_OK) {
+          if (produced > 0) return produced;
+          continue;
+        }
         zEof_ = true;
         return produced;
       }

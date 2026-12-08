@@ -99,6 +99,21 @@ inline bool decompressZlibUnlimited(const uint8_t* src, size_t srcLen, int windo
     }
 
     if (ret == Z_STREAM_END) {
+      // Support RFC 1952 concatenated gzip members (e.g. pigz / chunked gzip writers).
+      if (windowBits >= 16) {
+        const size_t curPos = inOff - static_cast<size_t>(zs.avail_in);
+        if (curPos + 2u <= srcLen && src[curPos] == 0x1Fu && src[curPos + 1u] == 0x8Bu) {
+          if (zs.avail_in < 2u) {
+            const size_t chunk = std::min(kMaxSlice, srcLen - curPos);
+            zs.next_in = zInPtr(src + curPos);
+            zs.avail_in = static_cast<ZAvail>(chunk);
+            inOff = curPos + chunk;
+          }
+          if (zInflateReset(&zs) == Z_OK) {
+            continue;
+          }
+        }
+      }
       out.resize(written);
       return true;
     }
