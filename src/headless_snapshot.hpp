@@ -38,6 +38,7 @@ struct HeadlessSnapshotConfig {
   float sunAzimuthDeg = 135.0f;
   float sunElevationDeg = 38.0f;
   SliceConfig slice{};
+  std::filesystem::path dumpAovsPrefix;
   std::filesystem::path shaderDir;
 };
 

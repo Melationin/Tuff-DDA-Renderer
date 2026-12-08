@@ -801,6 +801,7 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
   snapCfg.slice.enabled = opts.sliceEnabled;
   snapCfg.slice.minY = opts.sliceMinY;
   snapCfg.slice.maxY = opts.sliceMaxY;
+  snapCfg.dumpAovsPrefix = opts.dumpAovsPrefix;
   snapCfg.shaderDir = opts.shaderDir;
 
   std::array<uint8_t, 16 * 16 * 4> lightmapRgba{};

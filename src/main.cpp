@@ -58,6 +58,7 @@ void printUsage() {
             << "  --sun <azDeg,elDeg>           Custom sun azimuth & elevation degrees (e.g. 135,28)\n"
             << "  --denoiser <oidn|svgf|none>   Path tracing denoiser (default: oidn neural GPU/CPU)\n"
             << "  --no-denoise                  Disable denoiser (alias for --denoiser none)\n"
+            << "  --dump-aovs <prefix>          Export pre-denoise HDR (.exr/.png), Albedo, Normal, Depth (.exr/.png)\n"
             << "  --max-ram <MB>                Memory budget in MB (default: 4096 = 4 GB, 0 = unlimited)\n"
             << "  -h, --help                    Show this help\n";
 }
@@ -249,6 +250,10 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
     } else if (arg == "--no-denoise") {
       opts.ptDenoise = false;
       opts.ptDenoiser = dda::PtDenoiser::None;
+    } else if (arg == "--dump-aovs" || arg == "--aovs") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      opts.dumpAovsPrefix = std::filesystem::path(v);
     } else if (arg == "--sun") {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }

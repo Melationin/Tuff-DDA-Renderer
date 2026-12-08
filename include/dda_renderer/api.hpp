@@ -32,6 +32,7 @@ struct RenderOptions {
   std::filesystem::path clientJarPath;      // Minecraft client JAR for vanilla textures & models
   std::filesystem::path outputPath;         // Single PNG output path (optional if fourCornersPrefix set)
   std::filesystem::path fourCornersPrefix;  // Prefix for _NE/_NW/_SW/_SE.png (optional)
+  std::filesystem::path dumpAovsPrefix;     // Optional prefix to dump raw HDR (.exr/.png), Albedo, Normal, Depth (.exr/.png)
   std::filesystem::path shaderDir;          // Optional override for raymarch_snapshot.comp.spv directory
 
   Backend backend = Backend::Gpu;

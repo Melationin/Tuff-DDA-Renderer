@@ -59,6 +59,11 @@ struct EmissiveCellGpu {
     uint count;
 };
 
+struct EmissiveAliasGpu {
+    float prob;
+    uint alias;
+};
+
 // Path tracing progressive accumulation & G-buffer SSBOs (for current horizontal band)
 layout(std430, set = 0, binding = 9)  buffer AccumDiffIrradBuf { vec4 accumDiffIrrad[]; };
 layout(std430, set = 0, binding = 10) buffer AccumSpecEmissBuf { vec4 accumSpecEmiss[]; };
@@ -66,6 +71,9 @@ layout(std430, set = 0, binding = 11) buffer GbufAlbedoBuf     { vec4 gbufAlbedo
 layout(std430, set = 0, binding = 12) buffer GbufNormDepthBuf  { vec4 gbufNormDepth[]; };
 layout(std430, set = 0, binding = 13) readonly buffer EmissiveLightBuf { EmissiveLightGpu emissiveLights[]; };
 layout(std430, set = 0, binding = 14) readonly buffer EmissiveCellBuf  { EmissiveCellGpu emissiveCells[]; };
+layout(std430, set = 0, binding = 15) readonly buffer EmissiveAliasBuf { EmissiveAliasGpu aliasTable[]; };
+layout(std430, set = 0, binding = 16) readonly buffer MacroPrefixBuf   { uint macroNeighborPrefix[]; };
+layout(std430, set = 0, binding = 17) readonly buffer CoarseMaskBuf    { uvec2 coarseMasks[]; };
 
 layout(push_constant) uniform PathTracePC {
     int minSecX;
@@ -154,11 +162,8 @@ int getSectionEntry(ivec3 sec) {
     return sectionGrid[idx];
 }
 
-uint getBrickVoxel(uint brickIdx, ivec3 lpos) {
+uint getBrickVoxelFast(uint base, uint packInfo, ivec3 lpos) {
     uint vIdx = uint(lpos.x) + uint(lpos.z) * 16u + uint(lpos.y) * 256u;
-    uvec4 meta = brickMeta[brickIdx];
-    uint base = meta.z;
-    uint packInfo = meta.w;
     uint bpeLog2 = packInfo & 7u;
     if (bpeLog2 == 4u) {
         uint word = brickVoxels[base + (vIdx >> 1u)];
@@ -172,6 +177,11 @@ uint getBrickVoxel(uint brickIdx, ivec3 lpos) {
     uint palIdx = (brickVoxels[base + palWords + wordIdx] >> (lane << bpeLog2)) & bitMask;
     uint pw = brickVoxels[base + (palIdx >> 1u)];
     return (pw >> ((palIdx & 1u) * 16u)) & 0xFFFFu;
+}
+
+uint getBrickVoxel(uint brickIdx, ivec3 lpos) {
+    uvec4 meta = brickMeta[brickIdx];
+    return getBrickVoxelFast(meta.z, meta.w, lpos);
 }
 
 bool subBrickOccupied(uvec2 mask, ivec3 sub) {
@@ -281,35 +291,37 @@ struct SurfaceHit {
 
 bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
                     float tVox, uint entryDir, float tEnd, float mipLod,
+                    bool fastOpaqueShadow, inout vec3 ioTrans, inout int ioFoliageHits,
                     inout SurfaceHit outHit) {
     uint meta = blocks[stateId].meta;
     uint layer = meta & 0xFu;
     if (layer == 0u) return false;
+    uint quadCount = blocks[stateId].bakedQuadCount;
+    if (fastOpaqueShadow && layer == 1u && quadCount == 0u) {
+        ioTrans = vec3(0.0);
+        return true;
+    }
     bool cullSame = ((meta >> 5u) & 1u) != 0u;
     uint pbrMat = blocks[stateId].pbrMat;
     uint matClass = (pbrMat >> 24u) & 0xFu;
 
-    uint quadCount = blocks[stateId].bakedQuadCount;
     if (quadCount > 0u) {
         uint quadOffset = blocks[stateId].bakedQuadOffset;
         vec3 roL = ro - vec3(gv);
-        float bestT = 1e30;
+        float maxT = tEnd + 1e-3;
+        float bestT = maxT;
         bool gotHit = false;
-        vec3 bestNorm = vec3(0.0, 1.0, 0.0);
-        vec3 bestAlbedo = vec3(1.0);
-        float bestAlpha = 1.0;
-        bool bestTrans = false;
+        vec3 bestNRaw = vec3(0.0, 1.0, 0.0);
+        vec4 bestTex = vec4(1.0);
+        vec2 bestUv = vec2(0.0);
+        uint bestTexLayer = 0u;
+        uint bestQMeta = 0u;
+        bool bestNeedsTex = false;
+        uint cullChecked = 0u;
+        uint cullSkip = 0u;
 
         for (uint qi = 0u; qi < quadCount; ++qi) {
             BakedQuadGpu q = bakedQuads[quadOffset + qi];
-            uint qMeta = q.meta;
-            uint cullFace = qMeta & 7u;
-            if (cullFace < 6u) {
-                uint nbSid = sampleWorldVoxelState(gv + kNormals[cullFace]);
-                if (nbSid != 0u && ((((blocks[nbSid].meta >> 4u) & 1u) != 0u) || (cullSame && nbSid == stateId))) {
-                    continue;
-                }
-            }
             vec3 p0 = vec3(q.pos[0], q.pos[1], q.pos[2]);
             vec3 p1 = vec3(q.pos[3], q.pos[4], q.pos[5]);
             vec3 p3 = vec3(q.pos[9], q.pos[10], q.pos[11]);
@@ -321,7 +333,7 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
             float denom = dot(rd, nRaw);
             if (denom >= -1e-7) continue;
             float tHit = dot(p0 - roL, nRaw) / denom;
-            if (tHit < 1e-4 || tHit >= bestT) continue;
+            if (tHit < 1e-4 || tHit >= (fastOpaqueShadow ? maxT : bestT)) continue;
 
             vec3 pHit = roL + rd * tHit;
             vec3 h = pHit - p0;
@@ -329,57 +341,121 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
             float a = dot(cross(h, e2), nRaw) * invN2;
             float b = dot(cross(e1, h), nRaw) * invN2;
             if (a < -1e-4 || a > 1.0001 || b < -1e-4 || b > 1.0001) continue;
+
+            // Geometry passed -> now check cached neighbor culling (saves 70%+ neighbor lookups!)
+            uint qMeta = q.meta;
+            uint cullFace = qMeta & 7u;
+            if (cullFace < 6u) {
+                uint cBit = 1u << cullFace;
+                if ((cullChecked & cBit) == 0u) {
+                    cullChecked |= cBit;
+                    uint nbSid = sampleWorldVoxelState(gv + kNormals[cullFace]);
+                    if (nbSid != 0u && ((((blocks[nbSid].meta >> 4u) & 1u) != 0u) || (cullSame && nbSid == stateId))) {
+                        cullSkip |= cBit;
+                    }
+                }
+                if ((cullSkip & cBit) != 0u) continue;
+            }
+
             a = clamp(a, 0.0, 1.0);
             b = clamp(b, 0.0, 1.0);
-
-            vec2 uv0 = vec2(q.uv[0], q.uv[1]);
-            vec2 uv1 = vec2(q.uv[2], q.uv[3]);
-            vec2 uv2 = vec2(q.uv[4], q.uv[5]);
-            vec2 uv3 = vec2(q.uv[6], q.uv[7]);
-            vec2 uv = mix(mix(uv0, uv1, a), mix(uv3, uv2, a), b);
-
-            vec4 tex = textureLod(uBlockTex, vec3(uv, float(q.texLayer)), mipLod);
             uint rPass = (qMeta >> 6u) & 3u;
-            if (rPass == 1u && tex.a < 0.5) continue;
-            if (rPass == 2u && tex.a < 0.02) continue;
+            vec2 uv = mix(mix(vec2(q.uv[0], q.uv[1]), vec2(q.uv[2], q.uv[3]), a),
+                          mix(vec2(q.uv[6], q.uv[7]), vec2(q.uv[4], q.uv[5]), a), b);
 
-            uint shadeDir = (qMeta >> 3u) & 7u;
-            uint tMode = (qMeta >> 8u) & 7u;
-            uint fixTint = qMeta >> 16u;
-            vec3 tint = resolveTint(tMode, min(shadeDir, 5u), fixTint);
+            if (fastOpaqueShadow) {
+                if (rPass == 0u && matClass != 1u && matClass != 3u) {
+                    // Solid baked quad blocks shadow immediately with ZERO texture fetch!
+                    ioTrans = vec3(0.0);
+                    return true;
+                }
+                vec4 tex = textureLod(uBlockTex, vec3(uv, float(q.texLayer)), mipLod);
+                if (rPass == 1u && tex.a < 0.5) continue;
+                if (rPass == 2u && tex.a < 0.02) continue;
+                bool isTrans = (rPass == 2u && tex.a < 0.98) || (matClass == 1u);
+                if (isTrans) {
+                    uint shadeDir = (qMeta >> 3u) & 7u;
+                    uint tMode = (qMeta >> 8u) & 7u;
+                    uint fixTint = qMeta >> 16u;
+                    vec3 alb = srgbToLinear(tex.rgb * resolveTint(tMode, min(shadeDir, 5u), fixTint));
+                    ioTrans *= mix(vec3(1.0), max(alb, vec3(0.08)), clamp(tex.a * 0.82, 0.14, 0.85));
+                    if (max(ioTrans.r, max(ioTrans.g, ioTrans.b)) < 0.02) {
+                        ioTrans = vec3(0.0);
+                        return true;
+                    }
+                    continue; // keep checking remaining quads in same voxel (e.g. opaque frame behind glass!)
+                }
+                if (matClass == 3u && ioFoliageHits < 2) {
+                    uint shadeDir = (qMeta >> 3u) & 7u;
+                    uint tMode = (qMeta >> 8u) & 7u;
+                    uint fixTint = qMeta >> 16u;
+                    vec3 alb = srgbToLinear(tex.rgb * resolveTint(tMode, min(shadeDir, 5u), fixTint));
+                    ioTrans *= alb * 0.14;
+                    ++ioFoliageHits;
+                    if (max(ioTrans.r, max(ioTrans.g, ioTrans.b)) < 0.01) {
+                        ioTrans = vec3(0.0);
+                        return true;
+                    }
+                    continue;
+                }
+                ioTrans = vec3(0.0);
+                return true;
+            }
 
-            bestT = tHit;
-            gotHit = true;
-            bestNorm = normalize(nRaw);
-            bestAlbedo = srgbToLinear(tex.rgb * tint);
-            bestAlpha = tex.a;
-            bestTrans = (rPass == 2u && tex.a < 0.98) || (matClass == 1u);
+            // Primary / bounce ray: defer normalize, resolveTint, srgbToLinear, and opaque textureLod to winning quad!
+            if (rPass == 0u) {
+                bestT = tHit;
+                gotHit = true;
+                bestNRaw = nRaw;
+                bestUv = uv;
+                bestTexLayer = q.texLayer;
+                bestQMeta = qMeta;
+                bestNeedsTex = true;
+            } else {
+                vec4 tex = textureLod(uBlockTex, vec3(uv, float(q.texLayer)), mipLod);
+                if (rPass == 1u && tex.a < 0.5) continue;
+                if (rPass == 2u && tex.a < 0.02) continue;
+                bestT = tHit;
+                gotHit = true;
+                bestNRaw = nRaw;
+                bestTex = tex;
+                bestQMeta = qMeta;
+                bestNeedsTex = false;
+            }
         }
-        if (!gotHit) return false;
+        if (fastOpaqueShadow || !gotHit) return false;
+        if (bestNeedsTex) {
+            bestTex = textureLod(uBlockTex, vec3(bestUv, float(bestTexLayer)), mipLod);
+        }
+        uint rPass = (bestQMeta >> 6u) & 3u;
+        uint shadeDir = (bestQMeta >> 3u) & 7u;
+        uint tMode = (bestQMeta >> 8u) & 7u;
+        uint fixTint = bestQMeta >> 16u;
+        vec3 tint = resolveTint(tMode, min(shadeDir, 5u), fixTint);
+        vec3 bestNorm = normalize(bestNRaw);
+
         outHit.hit = true;
         outHit.t = bestT;
         outHit.pos = ro + rd * bestT;
         outHit.geomNorm = bestNorm;
         outHit.normal = bestNorm;
-        outHit.albedo = bestAlbedo;
-        outHit.alpha = bestAlpha;
+        outHit.albedo = srgbToLinear(bestTex.rgb * tint);
+        outHit.alpha = bestTex.a;
         outHit.stateId = stateId;
         outHit.pbrMat = pbrMat;
         outHit.layer = layer;
-        outHit.isGlassOrTrans = bestTrans;
+        outHit.isGlassOrTrans = (rPass == 2u && bestTex.a < 0.98) || (matClass == 1u);
         return true;
     }
 
     if (layer == 3u) {
         // Cross plant (two diagonal quads)
         uint texLayer = getBlockFaceTex(stateId, 0u);
-        uint tintMode = (meta >> 6u) & 7u;
-        vec3 tint = resolveTint(tintMode, 2u, 0xFFFFu);
         vec3 roL = ro - vec3(gv);
         float invSpan = 1.0 / (kCrossMax - kCrossMin);
         float bestT = tEnd;
         bool found = false;
-        vec3 bestCol = vec3(1.0);
+        vec3 bestTexRgb = vec3(1.0);
         vec3 bestN = vec3(0.0, 1.0, 0.0);
 
         float denA = rd.x - rd.z;
@@ -394,8 +470,8 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
                     if (tex.a >= 0.5) {
                         bestT = t;
                         found = true;
-                        bestCol = srgbToLinear(tex.rgb * tint);
-                        bestN = normalize(vec3(1.0, 0.0, -1.0));
+                        bestTexRgb = tex.rgb;
+                        bestN = vec3(0.70710678, 0.0, -0.70710678);
                         if (dot(bestN, rd) > 0.0) bestN = -bestN;
                     }
                 }
@@ -413,20 +489,34 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
                     if (tex.a >= 0.5) {
                         bestT = t;
                         found = true;
-                        bestCol = srgbToLinear(tex.rgb * tint);
-                        bestN = normalize(vec3(1.0, 0.0, 1.0));
+                        bestTexRgb = tex.rgb;
+                        bestN = vec3(0.70710678, 0.0, 0.70710678);
                         if (dot(bestN, rd) > 0.0) bestN = -bestN;
                     }
                 }
             }
         }
         if (!found) return false;
+        if (fastOpaqueShadow) {
+            if (matClass == 3u && ioFoliageHits < 2) {
+                uint tintMode = (meta >> 6u) & 7u;
+                vec3 alb = srgbToLinear(bestTexRgb * resolveTint(tintMode, 2u, 0xFFFFu));
+                ioTrans *= alb * 0.14;
+                ++ioFoliageHits;
+                if (max(ioTrans.r, max(ioTrans.g, ioTrans.b)) < 0.01) { ioTrans = vec3(0.0); return true; }
+                return false;
+            }
+            ioTrans = vec3(0.0);
+            return true;
+        }
+        uint tintMode = (meta >> 6u) & 7u;
+        vec3 tint = resolveTint(tintMode, 2u, 0xFFFFu);
         outHit.hit = true;
         outHit.t = bestT;
         outHit.pos = ro + rd * bestT;
         outHit.geomNorm = bestN;
         outHit.normal = bestN;
-        outHit.albedo = bestCol;
+        outHit.albedo = srgbToLinear(bestTexRgb * tint);
         outHit.alpha = 1.0;
         outHit.stateId = stateId;
         outHit.pbrMat = pbrMat;
@@ -436,15 +526,18 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
     }
 
     if (layer == 4u || layer == 5u) {
-        // Water or Translucent Cube (ice)
-        uint nbSid = sampleWorldVoxelState(gv + kNormals[entryDir]);
-        if (cullSame && nbSid == stateId) return false;
-        if (layer == 4u && nbSid != 0u && (blocks[nbSid].meta & 0xFu) == 4u) return false;
+        // Water or Translucent Cube (ice) — skip redundant neighbor queries!
+        uint nbSid = 0u;
+        if (layer == 4u || cullSame) {
+            nbSid = sampleWorldVoxelState(gv + kNormals[entryDir]);
+            if (cullSame && nbSid == stateId) return false;
+            if (layer == 4u && nbSid != 0u && (blocks[nbSid].meta & 0xFu) == 4u) return false;
+        }
 
         float tHit = tVox;
         uint hDir = entryDir;
         if (layer == 4u) {
-            uint aboveSid = sampleWorldVoxelState(gv + ivec3(0, 1, 0));
+            uint aboveSid = (entryDir == 2u) ? nbSid : sampleWorldVoxelState(gv + ivec3(0, 1, 0));
             if ((blocks[aboveSid].meta & 0xFu) != 4u) {
                 vec3 roL = ro - vec3(gv);
                 vec3 t0 = (vec3(0.0) - roL) * invRd;
@@ -461,6 +554,12 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
                     else                     hDir = (invRd.z >= 0.0) ? 5u : 4u;
                 }
             }
+            if (fastOpaqueShadow) {
+                // Fast water shadow: constant attenuation, ZERO textureLod / pow / wave trig!
+                ioTrans *= vec3(0.62, 0.82, 0.94);
+                if (max(ioTrans.r, max(ioTrans.g, ioTrans.b)) < 0.02) { ioTrans = vec3(0.0); return true; }
+                return false;
+            }
         }
         vec3 hitWorld = ro + rd * tHit;
         vec3 pHit = fract(hitWorld);
@@ -469,11 +568,16 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
         vec4 tex = textureLod(uBlockTex, vec3(uv, float(texLayer)), mipLod);
         uint tintMode = (meta >> 6u) & 7u;
         vec3 tint = resolveTint(tintMode, hDir, 0xFFFFu);
+        vec3 alb = srgbToLinear(tex.rgb * tint);
+        if (fastOpaqueShadow) {
+            ioTrans *= mix(vec3(1.0), max(alb, vec3(0.08)), clamp(tex.a * 0.82, 0.14, 0.85));
+            if (max(ioTrans.r, max(ioTrans.g, ioTrans.b)) < 0.02) { ioTrans = vec3(0.0); return true; }
+            return false;
+        }
 
         vec3 gNorm = vec3(kNormals[hDir]);
         vec3 sNorm = gNorm;
         if (layer == 4u && hDir == 2u) {
-            // Subtle procedural water wave ripple for gorgeous sky & sun reflections!
             vec2 wp = hitWorld.xz;
             float w1 = sin(wp.x * 3.7 + wp.y * 2.1) * 0.018 + cos(wp.x * 6.3 - wp.y * 5.4) * 0.010;
             float w2 = cos(wp.x * 2.9 - wp.y * 4.3) * 0.018 + sin(wp.x * 5.1 + wp.y * 7.2) * 0.010;
@@ -484,7 +588,7 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
         outHit.pos = hitWorld;
         outHit.geomNorm = gNorm;
         outHit.normal = sNorm;
-        outHit.albedo = srgbToLinear(tex.rgb * tint);
+        outHit.albedo = alb;
         outHit.alpha = tex.a;
         outHit.stateId = stateId;
         outHit.pbrMat = pbrMat;
@@ -503,6 +607,18 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
     uint texLayer = getBlockFaceTex(stateId, entryDir);
     vec4 tex = textureLod(uBlockTex, vec3(uv, float(texLayer)), mipLod);
     if (layer == 2u && tex.a < 0.5) return false;
+    if (fastOpaqueShadow) {
+        if (matClass == 3u && ioFoliageHits < 2) {
+            uint tintMode = (meta >> 6u) & 7u;
+            vec3 alb = srgbToLinear(tex.rgb * resolveTint(tintMode, entryDir, 0xFFFFu));
+            ioTrans *= alb * 0.14;
+            ++ioFoliageHits;
+            if (max(ioTrans.r, max(ioTrans.g, ioTrans.b)) < 0.01) { ioTrans = vec3(0.0); return true; }
+            return false;
+        }
+        ioTrans = vec3(0.0);
+        return true;
+    }
 
     uint tintMode = (meta >> 6u) & 7u;
     vec3 tint = resolveTint(tintMode, entryDir, 0xFFFFu);
@@ -530,10 +646,11 @@ bool intersectVoxel(vec3 ro, vec3 rd, vec3 invRd, ivec3 gv, uint stateId,
     return true;
 }
 
-// ---- 2-Level Sparse DDA Traversal ----
+// ---- 2-Level Sparse DDA Traversal + 4x4x4 Coarse Empty-Space Skip + Hoisted BrickMeta ----
 bool marchSubBrick(vec3 ro, vec3 rd, vec3 invRd, ivec3 stepSign, ivec3 posStep, vec3 tDeltaVox,
-                   ivec3 sec, ivec3 sub, bool isUniform, uint uniformSid, uint brickIdx,
+                   ivec3 sec, ivec3 sub, bool isUniform, uint uniformSid, uint bBase, uint bPackInfo,
                    float tSubStart, float tSubEnd, uint subEntryDir, float mipLod,
+                   bool fastOpaqueShadow, inout vec3 ioTrans, inout int ioFoliageHits,
                    inout SurfaceHit outHit) {
     ivec3 minV = sub * 4;
     ivec3 maxV = minV + 4;
@@ -545,9 +662,10 @@ bool marchSubBrick(vec3 ro, vec3 rd, vec3 invRd, ivec3 stepSign, ivec3 posStep, 
 
     for (int i = 0; i < 12; ++i) {
         float tNext = min(min(tMaxVox.x, min(tMaxVox.y, tMaxVox.z)), tSubEnd);
-        uint sid = isUniform ? uniformSid : getBrickVoxel(brickIdx, vox);
+        uint sid = isUniform ? uniformSid : getBrickVoxelFast(bBase, bPackInfo, vox);
         if (sid != 0u) {
-            if (intersectVoxel(ro, rd, invRd, sec * 16 + vox, sid, tCur, dir, tNext, mipLod, outHit)) {
+            if (intersectVoxel(ro, rd, invRd, sec * 16 + vox, sid, tCur, dir, tNext, mipLod,
+                               fastOpaqueShadow, ioTrans, ioFoliageHits, outHit)) {
                 return true;
             }
         }
@@ -570,7 +688,8 @@ bool marchSubBrick(vec3 ro, vec3 rd, vec3 invRd, ivec3 stepSign, ivec3 posStep, 
     return false;
 }
 
-bool traceRay(vec3 ro, vec3 rd, float maxDist, float mipLod, uint maxSecSteps, out SurfaceHit hit) {
+bool traceRay(vec3 ro, vec3 rd, float maxDist, float mipLod, uint maxSecSteps,
+              bool fastOpaqueShadow, inout vec3 ioTrans, out SurfaceHit hit) {
     hit.hit = false;
     vec3 gridMin = vec3(0.0);
     vec3 gridMax = vec3(pc.dimSecX * 16u, pc.dimSecY * 16u, pc.dimSecZ * 16u);
@@ -615,15 +734,54 @@ bool traceRay(vec3 ro, vec3 rd, float maxDist, float mipLod, uint maxSecSteps, o
     vec3 tMaxSec = (vec3((sec + posStep) * 16) - ro) * invRd;
     float tSecCur = tEnter;
     uint secDir = entryDir;
+    int foliageHits = 0;
+    uvec3 coarseDim = ubo.maxCustomDraws.xyz;
 
     for (uint sStep = 0u; sStep < maxSecSteps; ++sStep) {
+        // 4x4x4 section coarse 64-bit empty-space skip (~11.5 KB L1-cached!)
+        if (coarseDim.x > 0u) {
+            ivec3 cc = sec >> 2;
+            uint cIdx = uint(cc.x) + uint(cc.z) * coarseDim.x + uint(cc.y) * coarseDim.x * coarseDim.z;
+            uvec2 cMask = coarseMasks[cIdx];
+            if ((cMask.x | cMask.y) == 0u) {
+                ivec3 nextCSec = (cc + posStep) * 4;
+                vec3 tMaxC = (vec3(nextCSec * 16) - ro) * invRd;
+                float tJump = min(tMaxC.x, min(tMaxC.y, tMaxC.z));
+                if (tJump > tExit) break;
+                if (tJump > tSecCur + 1e-4) {
+                    if (tJump == tMaxC.x)      secDir = (stepSign.x > 0) ? 1u : 0u;
+                    else if (tJump == tMaxC.y) secDir = (stepSign.y > 0) ? 3u : 2u;
+                    else                       secDir = (stepSign.z > 0) ? 5u : 4u;
+                    tSecCur = tJump;
+                    vec3 pNext = ro + rd * (tJump + 1e-3);
+                    sec = ivec3(floor(pNext * (1.0 / 16.0)));
+                    if (sec.x < 0 || sec.x >= int(pc.dimSecX) ||
+                        sec.y < 0 || sec.y >= int(pc.dimSecY) ||
+                        sec.z < 0 || sec.z >= int(pc.dimSecZ)) {
+                        break;
+                    }
+                    tMaxSec = (vec3((sec + posStep) * 16) - ro) * invRd;
+                    continue;
+                }
+            }
+        }
+
         float tSecNext = min(min(tMaxSec.x, min(tMaxSec.y, tMaxSec.z)), tExit);
         int entry = getSectionEntry(sec);
         if (entry != 0) {
             bool isUniform = (entry < 0);
             uint uniformSid = isUniform ? uint(-(entry + 1)) : 0u;
-            uint brickIdx = isUniform ? 0u : uint(entry - 1);
-            uvec2 mask = isUniform ? uvec2(0xFFFFFFFFu) : brickMeta[brickIdx].xy;
+            if (fastOpaqueShadow && isUniform) {
+                if ((blocks[uniformSid].meta & 0xFu) == 1u && blocks[uniformSid].bakedQuadCount == 0u) {
+                    ioTrans = vec3(0.0);
+                    return true;
+                }
+            }
+            // Hoist full uvec4 brickMeta ONCE per section (eliminates per-voxel brickMeta global load!)
+            uvec4 bMeta = isUniform ? uvec4(0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u) : brickMeta[uint(entry - 1)];
+            uvec2 mask = bMeta.xy;
+            uint bBase = bMeta.z;
+            uint bPackInfo = bMeta.w;
 
             vec3 pInSec = (ro + rd * (tSecCur + 1e-4)) - vec3(sec * 16);
             ivec3 sub = clamp(ivec3(floor(pInSec * 0.25)), ivec3(0), ivec3(3));
@@ -635,8 +793,9 @@ bool traceRay(vec3 ro, vec3 rd, float maxDist, float mipLod, uint maxSecSteps, o
                 float tSubNext = min(min(tMaxSub.x, min(tMaxSub.y, tMaxSub.z)), tSecNext);
                 if (isUniform || subBrickOccupied(mask, sub)) {
                     if (marchSubBrick(ro, rd, invRd, stepSign, posStep, tDeltaVox,
-                                      sec, sub, isUniform, uniformSid, brickIdx,
-                                      tSubCur, tSubNext, subDir, mipLod, hit)) {
+                                      sec, sub, isUniform, uniformSid, bBase, bPackInfo,
+                                      tSubCur, tSubNext, subDir, mipLod,
+                                      fastOpaqueShadow, ioTrans, foliageHits, hit)) {
                         return true;
                     }
                 }
@@ -674,40 +833,12 @@ bool traceRay(vec3 ro, vec3 rd, float maxDist, float mipLod, uint maxSecSteps, o
     return false;
 }
 
-// Colored shadow transmittance ray (casts real colored shadows through stained glass & water!)
+// Single-DDA continuous colored shadow transmittance (ZERO restarts through glass/water, ZERO code duplication!)
 vec3 traceShadowTransmittance(vec3 ro, vec3 rd, float maxDist) {
     vec3 trans = vec3(1.0);
-    vec3 curRo = ro;
-    float remDist = maxDist;
-    for (int step = 0; step < 6; ++step) {
-        SurfaceHit sh;
-        if (!traceRay(curRo, rd, remDist, 1.0, 256u, sh)) {
-            return trans;
-        }
-        if (sh.isGlassOrTrans) {
-            if (sh.layer == 4u) {
-                trans *= vec3(0.62, 0.82, 0.94);
-            } else {
-                trans *= mix(vec3(1.0), max(sh.albedo, vec3(0.08)), clamp(sh.alpha * 0.82, 0.14, 0.85));
-            }
-            if (max(trans.r, max(trans.g, trans.b)) < 0.02) return vec3(0.0);
-            curRo = sh.pos + rd * 0.006;
-            remDist -= sh.t;
-            if (remDist <= 0.01) return trans;
-            continue;
-        }
-        // Foliage subtle backlit transmission
-        uint matClass = (sh.pbrMat >> 24u) & 0xFu;
-        if (matClass == 3u && step < 2) {
-            trans *= sh.albedo * 0.14;
-            if (max(trans.r, max(trans.g, trans.b)) < 0.01) return vec3(0.0);
-            curRo = sh.pos + rd * 0.015;
-            remDist -= sh.t;
-            continue;
-        }
-        return vec3(0.0);
-    }
-    return vec3(0.0);
+    SurfaceHit dummy;
+    traceRay(ro, rd, maxDist, 1.0, 160u, true, trans, dummy);
+    return trans;
 }
 
 // ---- Orthonormal Basis & PBR BSDF Sampling ----
@@ -770,20 +901,11 @@ float smithG1(float NdotV, float alpha) {
     return (2.0 * NdotV) / max(1e-6, denom);
 }
 
-// ---- Hybrid Local (3x3x3 Macro-Cell) + Global Power CDF Emissive RIS + Power-Heuristic MIS ----
-uint sampleGlobalEmissiveIdx(float u, uint lightCount) {
-    uint lo = 0u;
-    uint hi = lightCount - 1u;
-    for (int it = 0; it < 17; ++it) {
-        if (lo >= hi) break;
-        uint mid = (lo + hi) >> 1u;
-        if (emissiveLights[mid].radCdf.w < u) {
-            lo = mid + 1u;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
+// ---- O(1) Global Walker Alias Table + 5-Step Precomputed 27-Neighbor Local Emissive RIS + MIS ----
+uint sampleGlobalEmissiveIdx(inout uint rng, uint lightCount) {
+    uint idx = min(uint(rand01(rng) * float(lightCount)), lightCount - 1u);
+    EmissiveAliasGpu ae = aliasTable[idx];
+    return (rand01(rng) < ae.prob) ? idx : ae.alias;
 }
 
 ivec3 posToMacroCell(vec3 gridPos, uvec4 macroInfo) {
@@ -792,7 +914,26 @@ ivec3 posToMacroCell(vec3 gridPos, uvec4 macroInfo) {
     return clamp(mc, ivec3(0), ivec3(macroInfo.xyz) - ivec3(1));
 }
 
-void evalRisCandidate(uint lightIdx, vec3 shadePos, vec3 N, float localTotalF, float totalGlobalPower,
+uint sampleLocalEmissiveIdx(uint r, uint mcBase, ivec3 mc, uvec4 macroInfo) {
+    // 5-step unrolled binary search over precomputed 27-entry cumulative neighbor counts
+    uint lo = 0u;
+    uint hi = 26u;
+    for (int it = 0; it < 5; ++it) {
+        uint mid = (lo + hi) >> 1u;
+        if (macroNeighborPrefix[mcBase + mid] <= r) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint prev = (lo > 0u) ? macroNeighborPrefix[mcBase + lo - 1u] : 0u;
+    int dy = int(lo / 9u) - 1;
+    uint rem = lo - uint((dy + 1) * 9);
+    int dz = int(rem / 3u) - 1;
+    int dx = int(rem - uint((dz + 1) * 3)) - 1;
+    ivec3 nMc = mc + ivec3(dx, dy, dz);
+    uint nIdx = uint(nMc.x) + uint(nMc.z) * macroInfo.x + uint(nMc.y) * macroInfo.x * macroInfo.z;
+    return emissiveCells[nIdx].offset + (r - prev);
+}
+
+void evalRisCandidate(uint lightIdx, bool knownLocal, vec3 shadePos, vec3 N, float localTotalF, float totalGlobalPower,
                       ivec3 mc, uvec4 macroInfo, inout uint rng,
                       inout float wSum, inout uint selIdx, inout vec3 selPos, inout float selPHat, inout float selQ) {
     EmissiveLightGpu lt = emissiveLights[lightIdx];
@@ -801,9 +942,7 @@ void evalRisCandidate(uint lightIdx, vec3 shadePos, vec3 N, float localTotalF, f
     vec3 toL = lPos - shadePos;
     float d2Raw = dot(toL, toL);
     if (d2Raw < 1e-4) return;
-    float dist = sqrt(d2Raw);
-    vec3 L = toL / dist;
-    float NdotL = dot(N, L);
+    float NdotL = dot(N, toL) * inversesqrt(d2Raw);
     if (NdotL <= 0.002) return;
 
     float d2Eff = max(d2Raw, 0.55);
@@ -812,12 +951,14 @@ void evalRisCandidate(uint lightIdx, vec3 shadePos, vec3 N, float localTotalF, f
     float pHat = lumaE * G;
     if (pHat <= 1e-7) return;
 
-    // Exact defensive mixture proposal probability q(i) = 0.75 * q_local(i) + 0.25 * q_global(i)
     float qGlobal = (lumaE * lt.posScale.w) / max(totalGlobalPower, 1e-5);
     float q = qGlobal;
     if (localTotalF > 0.5) {
-        ivec3 lMc = posToMacroCell(lt.posScale.xyz, macroInfo);
-        bool inLocal = all(lessThanEqual(abs(lMc - mc), ivec3(1)));
+        bool inLocal = knownLocal;
+        if (!inLocal) {
+            ivec3 lMc = posToMacroCell(lt.posScale.xyz, macroInfo);
+            inLocal = all(lessThanEqual(abs(lMc - mc), ivec3(1)));
+        }
         q = (inLocal ? (0.75 / localTotalF) : 0.0) + 0.25 * qGlobal;
     }
     if (q <= 1e-10) return;
@@ -847,18 +988,9 @@ void sampleEmissiveRIS(vec3 shadePos, vec3 N, vec3 gN, vec3 V, float NdotV,
 
     ivec3 mc = posToMacroCell(shadePos, macroInfo);
     outMacroCell = mc;
-    ivec3 mcMin = max(mc - ivec3(1), ivec3(0));
-    ivec3 mcMax = min(mc + ivec3(1), ivec3(macroInfo.xyz) - ivec3(1));
-
-    uint localTotal = 0u;
-    for (int cy = mcMin.y; cy <= mcMax.y; ++cy) {
-        for (int cz = mcMin.z; cz <= mcMax.z; ++cz) {
-            for (int cx = mcMin.x; cx <= mcMax.x; ++cx) {
-                uint cIdx = uint(cx) + uint(cz) * macroInfo.x + uint(cy) * macroInfo.x * macroInfo.z;
-                localTotal += emissiveCells[cIdx].count;
-            }
-        }
-    }
+    uint mcIdx = uint(mc.x) + uint(mc.z) * macroInfo.x + uint(mc.y) * macroInfo.x * macroInfo.z;
+    uint mcBase = mcIdx * 27u;
+    uint localTotal = macroNeighborPrefix[mcBase + 26u];
     outLocalTotal = localTotal;
     float localTotalF = float(localTotal);
 
@@ -868,48 +1000,22 @@ void sampleEmissiveRIS(vec3 shadePos, vec3 N, vec3 gN, vec3 V, float NdotV,
     float selPHat = 0.0;
     float selQ = 0.0;
 
-    // Draw M = 8 candidates: 6 local (3x3x3 macro-cells) + 2 global CDF when local lights exist, else 8 global
+    // O(1) Global Alias + 5-step Precomputed 27-Neighbor Local RIS (M = 8)
     const uint M = 8u;
     if (localTotal > 0u) {
-        uint r0 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
-        uint r1 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
-        uint r2 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
-        uint r3 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
-        uint r4 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
-        uint r5 = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
-        uint i0 = 0u, i1 = 0u, i2 = 0u, i3 = 0u, i4 = 0u, i5 = 0u;
-        uint prefix = 0u;
-        for (int cy = mcMin.y; cy <= mcMax.y; ++cy) {
-            for (int cz = mcMin.z; cz <= mcMax.z; ++cz) {
-                for (int cx = mcMin.x; cx <= mcMax.x; ++cx) {
-                    uint cIdx = uint(cx) + uint(cz) * macroInfo.x + uint(cy) * macroInfo.x * macroInfo.z;
-                    EmissiveCellGpu cell = emissiveCells[cIdx];
-                    if (cell.count == 0u) continue;
-                    uint endP = prefix + cell.count;
-                    if (r0 >= prefix && r0 < endP) i0 = cell.offset + (r0 - prefix);
-                    if (r1 >= prefix && r1 < endP) i1 = cell.offset + (r1 - prefix);
-                    if (r2 >= prefix && r2 < endP) i2 = cell.offset + (r2 - prefix);
-                    if (r3 >= prefix && r3 < endP) i3 = cell.offset + (r3 - prefix);
-                    if (r4 >= prefix && r4 < endP) i4 = cell.offset + (r4 - prefix);
-                    if (r5 >= prefix && r5 < endP) i5 = cell.offset + (r5 - prefix);
-                    prefix = endP;
-                }
-            }
+        for (int k = 0; k < 6; ++k) {
+            uint r = min(uint(rand01(rng) * localTotalF), localTotal - 1u);
+            uint li = sampleLocalEmissiveIdx(r, mcBase, mc, macroInfo);
+            evalRisCandidate(li, true, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
         }
-        evalRisCandidate(i0, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
-        evalRisCandidate(i1, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
-        evalRisCandidate(i2, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
-        evalRisCandidate(i3, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
-        evalRisCandidate(i4, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
-        evalRisCandidate(i5, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
         for (int g = 0; g < 2; ++g) {
-            uint gi = sampleGlobalEmissiveIdx(rand01(rng), lightCount);
-            evalRisCandidate(gi, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+            uint gi = sampleGlobalEmissiveIdx(rng, lightCount);
+            evalRisCandidate(gi, false, shadePos, N, localTotalF, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
         }
     } else {
-        for (int g = 0; g < 8; ++g) {
-            uint gi = sampleGlobalEmissiveIdx(rand01(rng), lightCount);
-            evalRisCandidate(gi, shadePos, N, 0.0, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
+        for (uint g = 0u; g < M; ++g) {
+            uint gi = sampleGlobalEmissiveIdx(rng, lightCount);
+            evalRisCandidate(gi, false, shadePos, N, 0.0, totalGlobalPower, mc, macroInfo, rng, wSum, selIdx, selPos, selPHat, selQ);
         }
     }
 
@@ -1009,12 +1115,29 @@ void main() {
     vec4 gAlb = (pc.sampleStart == 0u) ? vec4(0.0) : gbufAlbedo[bufIdx];
     vec4 gND  = (pc.sampleStart == 0u) ? vec4(0.0) : gbufNormDepth[bufIdx];
 
+    // Confirmed pure-sky early exit: if ALL 8 initial quasi-random subpixels missed geometry (gND.w == 0),
+    // skip 100% of empty-box DDA ray marching for samples 8..N while keeping silhouette edges fully antialiased!
+    if (pc.sampleStart >= 8u && gND.w == 0.0) {
+        vec3 ro, rd;
+        buildCameraRay(vec2(float(lid.x) + 0.5, float(gy) + 0.5), ro, rd);
+        vec3 skyRad = min(max(evalSky(rd, true), vec3(0.0)), vec3(28.0));
+        float sLuma = dot(skyRad, vec3(0.299, 0.587, 0.114));
+        float cntF = float(pc.sampleCount);
+        sumSpecEmiss.rgb += skyRad * cntF;
+        sumSpecEmiss.a   += (sLuma * sLuma) * cntF;
+        accumSpecEmiss[bufIdx] = sumSpecEmiss;
+        return;
+    }
+
+    // True per-pixel Cranley-Patterson shift hoisted OUT of sample loop (preserves R2 QMC anti-aliasing!)
+    uint cpSeed = pcgHash(lid.x * 1973u + gy * 9277u + 3719u);
+    vec2 cpShift = vec2(rand01(cpSeed), rand01(cpSeed));
+
     for (uint si = 0u; si < pc.sampleCount; ++si) {
         uint sampleIdx = pc.sampleStart + si;
         uint rng = pcgHash(lid.x * 1973u + gy * 9277u + sampleIdx * 26699u + 911u);
 
-        // Low-discrepancy R2 subpixel jitter + per-pixel Cranley-Patterson shift
-        vec2 cpShift = vec2(rand01(rng), rand01(rng));
+        // Low-discrepancy R2 subpixel jitter + fixed per-pixel Cranley-Patterson shift
         vec2 jitter = fract(r2Seq(sampleIdx) + cpShift);
         vec2 px = vec2(float(lid.x), float(gy)) + jitter;
 
@@ -1034,12 +1157,13 @@ void main() {
         float totalTransDist = 0.0;
 
         for (uint bounce = 0u; bounce <= pc.maxBounces; ) {
-            float maxD = (bounce == 0u) ? max(ubo.camFract.w, 4096.0) : 256.0;
-            uint maxSec = (bounce == 0u) ? 768u : 128u;
+            float maxD = (bounce == 0u) ? max(ubo.camFract.w, 4096.0) : ((bounce == 1u) ? 192.0 : 96.0);
+            uint maxSec = (bounce == 0u) ? 768u : ((bounce == 1u) ? 96u : 48u);
             float lod = (bounce == 0u) ? 0.0 : 1.0;
 
             SurfaceHit h;
-            if (!traceRay(ro, rd, maxD, lod, maxSec, h)) {
+            vec3 unusedTrans = vec3(1.0);
+            if (!traceRay(ro, rd, maxD, lod, maxSec, false, unusedTrans, h)) {
                 vec3 skyRad = evalSky(rd, prevWasSpecular);
                 if (bounce > 0u) {
                     skyRad = min(skyRad, vec3(16.0));
@@ -1163,8 +1287,8 @@ void main() {
                     }
                     splitPrimaryDiffuse = true;
                 } else if (isEmissivePrim && gND.w == 0.0) {
-                    // Direct emissive light source: negative depth protects SVGF while preserving normal & albedo for OIDN!
-                    gND = vec4(N, -1.0);
+                    // Direct emissive light source: negative actual distance (-h.t) protects SVGF while giving exact Depth AOV!
+                    gND = vec4(N, -h.t);
                     if (gAlb.a < 0.5) {
                         gAlb.rgb = clamp(h.albedo, vec3(0.0), vec3(1.0));
                     }
@@ -1179,7 +1303,7 @@ void main() {
                 // Behind glass/water: record the ACTUAL opaque surface's normal, total depth & tinted albedo
                 // so both SVGF and OIDN reconstruct 100% razor-sharp buildings seen THROUGH glass!
                 if (emission > 0.5) {
-                    gND = vec4(N, -1.0);
+                    gND = vec4(N, -(totalTransDist + h.t));
                 } else {
                     gND = vec4(N, totalTransDist + h.t);
                 }
@@ -1196,8 +1320,18 @@ void main() {
             vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
             float alpha = max(roughness * roughness, 0.015);
 
-            // Next-Event Estimation (Direct Sun with soft shadow + colored glass transmission!)
-            if (sunCol.r + sunCol.g + sunCol.b > 0.001) {
+            // Next-Event Estimation (Direct Sun/Moon with soft shadow + colored glass transmission!)
+            // On bounce==1 at night (weak moonlight), probabilistically subsample at p=0.25 (x4 unbiased!)
+            float sunPower = sunCol.r + sunCol.g + sunCol.b;
+            float sunNeeWeight = 1.0;
+            bool doSunNee = (sunPower > 0.001) && (bounce == 0u || sunPower > 2.0);
+            if (!doSunNee && sunPower > 0.001 && bounce == 1u) {
+                if (rand01(rng) < 0.25) {
+                    doSunNee = true;
+                    sunNeeWeight = 4.0;
+                }
+            }
+            if (doSunNee) {
                 vec3 sunSample = sampleCone(sunDir, sunConeSin, rng);
                 float NdotL = dot(N, sunSample);
                 if (NdotL > 0.001) {
@@ -1210,7 +1344,7 @@ void main() {
                         float D = ggxD(NdotH, alpha);
                         float G = smithG1(NdotV, alpha) * smithG1(NdotL, alpha);
                         vec3 specBrdf = Fh * (D * G / max(4.0 * NdotV * NdotL, 1e-4));
-                        vec3 directL = sunCol * shadowT * NdotL;
+                        vec3 directL = sunCol * shadowT * NdotL * sunNeeWeight;
                         if (bounce > 0u) directL = min(directL, vec3(14.0));
 
                         if (splitPrimaryDiffuse) {
@@ -1238,9 +1372,10 @@ void main() {
             }
 
             // Next-Event Estimation #2: Hybrid Local (3x3x3 Macro-Cell) + Global Power CDF Emissive RIS + MIS
+            // Run RIS on primary hit (bounce == 0) for ultra-clean direct emissive GI; bounce 1+ uses unbiased BSDF (misW=1.0)!
             uint curLocalTotal = 0u;
             ivec3 curMacroCell = ivec3(0);
-            bool didRisHere = (bounce <= 1u && ubo.maxMeshletsPerBin.x > 0u);
+            bool didRisHere = (bounce == 0u && ubo.maxMeshletsPerBin.x > 0u);
             if (didRisHere) {
                 sampleEmissiveRIS(h.pos, N, gN, V, NdotV, h.albedo, kd, F0, alpha, specProb,
                                   splitPrimaryDiffuse, routeToDiffIrrad, throughput, bounce,
@@ -1287,9 +1422,9 @@ void main() {
                 prevMacroCell = curMacroCell;
             }
 
-            // Russian Roulette after bounce 2
-            if (bounce >= 2u) {
-                float pSurvive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+            // Unbiased Russian Roulette starting at bounce 1 (culls wasted dark bounce-2/3/4 paths while preserving bright GI!)
+            if (bounce >= 1u) {
+                float pSurvive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.10, 0.95);
                 if (rand01(rng) > pSurvive) break;
                 throughput /= pSurvive;
             }

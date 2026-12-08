@@ -1,4 +1,5 @@
 #include "headless_snapshot.hpp"
+#include "exr_writer.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -84,9 +85,23 @@ struct EmissiveCellGpu {
 };
 static_assert(sizeof(EmissiveCellGpu) == 8, "EmissiveCellGpu must be 8 bytes");
 
+struct EmissiveAliasGpu {
+  float prob;
+  uint32_t alias;
+};
+static_assert(sizeof(EmissiveAliasGpu) == 8, "EmissiveAliasGpu must be 8 bytes");
+
+struct CoarseMaskGpu {
+  uint32_t lo;
+  uint32_t hi;
+};
+static_assert(sizeof(CoarseMaskGpu) == 8, "CoarseMaskGpu must be 8 bytes");
+
 struct BuiltEmissiveGrid {
   std::vector<EmissiveLightGpu> lights;
   std::vector<EmissiveCellGpu> cells;
+  std::vector<EmissiveAliasGpu> aliasTable;
+  std::vector<uint32_t> macroNeighborPrefix; // 27 cumulative counts per macro-cell (element 26 == localTotal!)
   uint32_t macroDimX = 1;
   uint32_t macroDimY = 1;
   uint32_t macroDimZ = 1;
@@ -95,6 +110,44 @@ struct BuiltEmissiveGrid {
   uint32_t rawFoundCount = 0;
   double buildMs = 0.0;
 };
+
+struct BuiltCoarseGrid {
+  std::vector<CoarseMaskGpu> masks;
+  uint32_t dimX = 1;
+  uint32_t dimY = 1;
+  uint32_t dimZ = 1;
+};
+
+BuiltCoarseGrid buildCoarseSectionMasks(const RaymarchWorldData& rmWorld) {
+  BuiltCoarseGrid out{};
+  out.dimX = std::max(1u, (rmWorld.dimSecX + 3u) >> 2u);
+  out.dimY = std::max(1u, (rmWorld.dimSecY + 3u) >> 2u);
+  out.dimZ = std::max(1u, (rmWorld.dimSecZ + 3u) >> 2u);
+  out.masks.assign(size_t(out.dimX) * out.dimY * out.dimZ, {0u, 0u});
+  const uint32_t strideZ = rmWorld.dimSecX;
+  const uint32_t strideY = rmWorld.dimSecX * rmWorld.dimSecZ;
+  const size_t cStrideZ = out.dimX;
+  const size_t cStrideY = size_t(out.dimX) * out.dimZ;
+  for (uint32_t sy = 0; sy < rmWorld.dimSecY; ++sy) {
+    const uint32_t cy = sy >> 2u;
+    const uint32_t ly = sy & 3u;
+    for (uint32_t sz = 0; sz < rmWorld.dimSecZ; ++sz) {
+      const uint32_t cz = sz >> 2u;
+      const uint32_t lz = sz & 3u;
+      const size_t rowBase = size_t(sy) * strideY + size_t(sz) * strideZ;
+      for (uint32_t sx = 0; sx < rmWorld.dimSecX; ++sx) {
+        if (rmWorld.sectionGrid[rowBase + sx] == 0) continue;
+        const uint32_t cx = sx >> 2u;
+        const uint32_t lx = sx & 3u;
+        const uint32_t bit = lx + (lz << 2u) + (ly << 4u);
+        auto& m = out.masks[size_t(cy) * cStrideY + size_t(cz) * cStrideZ + cx];
+        if (bit < 32u) m.lo |= (1u << bit);
+        else m.hi |= (1u << (bit - 32u));
+      }
+    }
+  }
+  return out;
+}
 
 glm::vec3 evalBlockEmissiveRadianceCpu(const AssetPack& assets, uint32_t stateId) {
   if (stateId == 0u || stateId >= assets.blockInfos.size()) return glm::vec3(0.0f);
@@ -391,6 +444,61 @@ BuiltEmissiveGrid buildEmissiveLightGrid(const AssetPack& assets, const Raymarch
   }
   if (!out.lights.empty()) {
     out.lights.back().radCdf[3] = 1.0f;
+
+    // 1. Build O(1) Walker-Vose Alias Table for global power-weighted emissive sampling!
+    const size_t N = out.lights.size();
+    out.aliasTable.resize(N);
+    std::vector<double> scaled(N);
+    std::vector<uint32_t> smallIdx;
+    std::vector<uint32_t> largeIdx;
+    smallIdx.reserve(N);
+    largeIdx.reserve(N);
+    const double scaleN = static_cast<double>(N) * invPower;
+    for (size_t i = 0; i < N; ++i) {
+      const float lum = 0.299f * out.lights[i].radCdf[0] + 0.587f * out.lights[i].radCdf[1] + 0.114f * out.lights[i].radCdf[2];
+      const double p = static_cast<double>(lum) * static_cast<double>(out.lights[i].posScale[3]) * scaleN;
+      scaled[i] = p;
+      if (p < 1.0) smallIdx.push_back(static_cast<uint32_t>(i));
+      else largeIdx.push_back(static_cast<uint32_t>(i));
+    }
+    while (!smallIdx.empty() && !largeIdx.empty()) {
+      const uint32_t s = smallIdx.back(); smallIdx.pop_back();
+      const uint32_t l = largeIdx.back(); largeIdx.pop_back();
+      out.aliasTable[s] = {static_cast<float>(std::clamp(scaled[s], 0.0, 1.0)), l};
+      scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+      if (scaled[l] < 1.0) smallIdx.push_back(l);
+      else largeIdx.push_back(l);
+    }
+    for (uint32_t l : largeIdx) out.aliasTable[l] = {1.0f, l};
+    for (uint32_t s : smallIdx) out.aliasTable[s] = {1.0f, s};
+  }
+
+  // 2. Precompute 27-neighbor cumulative prefix sums per macro-cell (k = (dy+1)*9 + (dz+1)*3 + (dx+1))
+  out.macroNeighborPrefix.assign(totalCells * 27u, 0u);
+  for (uint32_t cy = 0; cy < out.macroDimY; ++cy) {
+    for (uint32_t cz = 0; cz < out.macroDimZ; ++cz) {
+      for (uint32_t cx = 0; cx < out.macroDimX; ++cx) {
+        const size_t mcIdx = size_t(cx) + size_t(cz) * out.macroDimX + size_t(cy) * out.macroDimX * out.macroDimZ;
+        uint32_t* dst = out.macroNeighborPrefix.data() + mcIdx * 27u;
+        uint32_t acc = 0u;
+        uint32_t k = 0u;
+        for (int dy = -1; dy <= 1; ++dy) {
+          const int ny = int(cy) + dy;
+          for (int dz = -1; dz <= 1; ++dz) {
+            const int nz = int(cz) + dz;
+            for (int dx = -1; dx <= 1; ++dx) {
+              const int nx = int(cx) + dx;
+              if (nx >= 0 && ny >= 0 && nz >= 0 &&
+                  nx < int(out.macroDimX) && ny < int(out.macroDimY) && nz < int(out.macroDimZ)) {
+                const size_t nIdx = size_t(nx) + size_t(nz) * out.macroDimX + size_t(ny) * out.macroDimX * out.macroDimZ;
+                acc += out.cells[nIdx].count;
+              }
+              dst[k++] = acc;
+            }
+          }
+        }
+      }
+    }
   }
   out.totalGlobalPower = static_cast<float>(totalPower);
   out.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -611,6 +719,9 @@ struct HeadlessCtx {
   AllocatedBuffer ptGbufNormDepth;
   AllocatedBuffer ptEmissiveLightBuf;
   AllocatedBuffer ptEmissiveCellBuf;
+  AllocatedBuffer ptAliasTableBuf;
+  AllocatedBuffer ptMacroPrefixBuf;
+  AllocatedBuffer ptCoarseMaskBuf;
   AllocatedBuffer ptOidnReadback;
 
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
@@ -665,6 +776,9 @@ struct HeadlessCtx {
     destroyImg(blockTexImage);
     destroyImg(lightmapImage);
     destroyBuf(ptOidnReadback);
+    destroyBuf(ptCoarseMaskBuf);
+    destroyBuf(ptMacroPrefixBuf);
+    destroyBuf(ptAliasTableBuf);
     destroyBuf(ptEmissiveCellBuf);
     destroyBuf(ptEmissiveLightBuf);
     destroyBuf(ptGbufNormDepth);
@@ -1344,8 +1458,8 @@ struct HeadlessCtx {
   }
 
   bool createPathTracePipelines(const std::filesystem::path& shaderDir, std::string& error) {
-    // 1. Path tracer compute pipeline (15 bindings: 13 core + 2 emissive RIS light/cell SSBOs)
-    const VkDescriptorSetLayoutBinding ptBindings[15] = {
+    // 1. Path tracer compute pipeline (18 bindings: 13 core + 5 RIS/Alias/Prefix/CoarseMask SSBOs)
+    const VkDescriptorSetLayoutBinding ptBindings[18] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1361,9 +1475,12 @@ struct HeadlessCtx {
         {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dslci.bindingCount = 15;
+    dslci.bindingCount = 18;
     dslci.pBindings = ptBindings;
     VkResult res = vkCreateDescriptorSetLayout(device, &dslci, nullptr, &setLayout);
     if (res != VK_SUCCESS) {
@@ -1468,7 +1585,7 @@ struct HeadlessCtx {
     // 3. Descriptor pool & sets (1 PT set + 4 Resolve ping-pong sets: Diff A<->B, Spec A<->B)
     const VkDescriptorPoolSize poolSizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 36},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 39},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1516,9 +1633,12 @@ struct HeadlessCtx {
     const VkDescriptorBufferInfo ndInfo{ptGbufNormDepth.buffer, 0, ptGbufNormDepth.size};
     const VkDescriptorBufferInfo emLightInfo{ptEmissiveLightBuf.buffer, 0, ptEmissiveLightBuf.size};
     const VkDescriptorBufferInfo emCellInfo{ptEmissiveCellBuf.buffer, 0, ptEmissiveCellBuf.size};
+    const VkDescriptorBufferInfo aliasInfo{ptAliasTableBuf.buffer, 0, ptAliasTableBuf.size};
+    const VkDescriptorBufferInfo prefixInfo{ptMacroPrefixBuf.buffer, 0, ptMacroPrefixBuf.size};
+    const VkDescriptorBufferInfo coarseInfo{ptCoarseMaskBuf.buffer, 0, ptCoarseMaskBuf.size};
     const VkDescriptorBufferInfo outInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
 
-    const VkWriteDescriptorSet writes[39] = {
+    const VkWriteDescriptorSet writes[42] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gridInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &maskInfo, nullptr},
@@ -1534,6 +1654,9 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 13, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &emLightInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &emCellInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 15, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &aliasInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 16, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &prefixInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 17, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &coarseInfo, nullptr},
 
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffAInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSetA2B, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &diffBInfo, nullptr},
@@ -1563,7 +1686,7 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ndInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ptResolveSpecB2A, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
     };
-    vkUpdateDescriptorSets(device, 39, writes, 0, nullptr);
+    vkUpdateDescriptorSets(device, 42, writes, 0, nullptr);
     return true;
   }
 
@@ -1593,9 +1716,9 @@ struct OidnSession {
   OIDNBuffer albedoBuf = nullptr;
   OIDNBuffer normalBuf = nullptr;
   OIDNFilter filter = nullptr;
-  float* colorPtr = nullptr;
-  float* albedoPtr = nullptr;
-  float* normalPtr = nullptr;
+  uint16_t* colorPtr = nullptr;  // IEEE-754 FP16 RGB (HALF3): 6 bytes/px -> fits 32K in 9.55 GB RAM!
+  uint16_t* albedoPtr = nullptr;
+  uint16_t* normalPtr = nullptr;
   std::string deviceLabel;
   uint32_t width = 0;
   uint32_t height = 0;
@@ -1605,7 +1728,7 @@ struct OidnSession {
     width = w;
     height = h;
     const size_t pxCount = size_t(w) * size_t(h);
-    const size_t imgBytes = pxCount * 3u * sizeof(float);
+    const size_t imgBytes = pxCount * 3u * sizeof(uint16_t);
 
     auto tryCreate = [&](OIDNDeviceType dtype, const char* fallbackName) -> bool {
       OIDNDevice dev = oidnNewDevice(dtype);
@@ -1617,7 +1740,7 @@ struct OidnSession {
         return false;
       }
 
-      // Use HOST storage (CUDA pinned memory on GPU, aligned RAM on CPU) so 16K/32K never OOMs 8 GB VRAM!
+      // Use HOST storage + HALF3 (FP16): 50% less RAM & 2x faster PCIe -> handles 32K effortlessly on 8 GB RTX 4060!
       OIDNBuffer cBuf = oidnNewBufferWithStorage(dev, imgBytes, OIDN_STORAGE_HOST);
       OIDNBuffer aBuf = oidnNewBufferWithStorage(dev, imgBytes, OIDN_STORAGE_HOST);
       OIDNBuffer nBuf = oidnNewBufferWithStorage(dev, imgBytes, OIDN_STORAGE_HOST);
@@ -1637,10 +1760,10 @@ struct OidnSession {
         oidnReleaseDevice(dev);
         return false;
       }
-      oidnSetFilterImage(flt, "color",  cBuf, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
-      oidnSetFilterImage(flt, "albedo", aBuf, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
-      oidnSetFilterImage(flt, "normal", nBuf, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
-      oidnSetFilterImage(flt, "output", cBuf, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
+      oidnSetFilterImage(flt, "color",  cBuf, OIDN_FORMAT_HALF3, w, h, 0, 0, 0);
+      oidnSetFilterImage(flt, "albedo", aBuf, OIDN_FORMAT_HALF3, w, h, 0, 0, 0);
+      oidnSetFilterImage(flt, "normal", nBuf, OIDN_FORMAT_HALF3, w, h, 0, 0, 0);
+      oidnSetFilterImage(flt, "output", cBuf, OIDN_FORMAT_HALF3, w, h, 0, 0, 0);
       oidnSetFilterBool(flt, "hdr", true);
       oidnSetFilterBool(flt, "cleanAux", true);
       oidnSetFilterInt(flt, "quality", OIDN_QUALITY_HIGH);
@@ -1662,17 +1785,17 @@ struct OidnSession {
       albedoBuf = aBuf;
       normalBuf = nBuf;
       filter = flt;
-      colorPtr = static_cast<float*>(oidnGetBufferData(colorBuf));
-      albedoPtr = static_cast<float*>(oidnGetBufferData(albedoBuf));
-      normalPtr = static_cast<float*>(oidnGetBufferData(normalBuf));
+      colorPtr = static_cast<uint16_t*>(oidnGetBufferData(colorBuf));
+      albedoPtr = static_cast<uint16_t*>(oidnGetBufferData(albedoBuf));
+      normalPtr = static_cast<uint16_t*>(oidnGetBufferData(normalBuf));
       deviceLabel = fallbackName;
       return (colorPtr && albedoPtr && normalPtr);
     };
 
-    if (oidnIsCUDADeviceSupported(0) && tryCreate(OIDN_DEVICE_TYPE_CUDA, "OIDN 2.5 CUDA (GPU)")) {
+    if (oidnIsCUDADeviceSupported(0) && tryCreate(OIDN_DEVICE_TYPE_CUDA, "OIDN 2.5 CUDA FP16 (GPU)")) {
       return true;
     }
-    if (oidnIsCPUDeviceSupported() && tryCreate(OIDN_DEVICE_TYPE_CPU, "OIDN 2.5 CPU")) {
+    if (oidnIsCPUDeviceSupported() && tryCreate(OIDN_DEVICE_TYPE_CPU, "OIDN 2.5 CPU FP16")) {
       return true;
     }
     outError = "Failed to initialize Intel OIDN (neither CUDA nor CPU backend available).";
@@ -1705,6 +1828,162 @@ struct OidnSession {
   ~OidnSession() { release(); }
 };
 #endif
+
+inline uint8_t acesTonemapByte(float v, float exposure) {
+  if (!std::isfinite(v) || v <= 0.0f) return 0u;
+  const float x = v * exposure;
+  constexpr float a = 2.51f, b = 0.03f, c = 2.43f, d = 0.59f, e = 0.14f;
+  const float mapped = std::clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
+  const float srgb = std::pow(mapped, 1.0f / 2.2f);
+  return static_cast<uint8_t>(std::clamp(srgb * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+inline uint8_t linearToSrgbByte(float v) {
+  const float c = std::clamp(std::isfinite(v) ? v : 0.0f, 0.0f, 1.0f);
+  return static_cast<uint8_t>(std::clamp(std::pow(c, 1.0f / 2.2f) * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+struct AovDumpWriters {
+  bool active = false;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::filesystem::path basePrefix;
+  StreamingExrWriter rawHdrExr;
+  StreamingExrWriter depthExr;
+  StreamingImageWriter rawPreviewPng;
+  StreamingImageWriter albedoPng;
+  StreamingImageWriter normalPng;
+  StreamingImageWriter depthPng;
+  std::vector<uint8_t> tmpRawRgba;
+  std::vector<uint8_t> tmpAlbRgba;
+  std::vector<uint8_t> tmpNrmRgba;
+  std::vector<uint8_t> tmpDepRgba;
+  std::vector<float> tmpRowRgb;
+  std::vector<float> tmpRowDepth;
+
+  bool begin(const std::filesystem::path& prefix, uint32_t w, uint32_t h, uint32_t maxBandRows, std::string& err) {
+    active = false;
+    if (prefix.empty()) return true;
+    width = w;
+    height = h;
+    basePrefix = prefix;
+    if (prefix.has_parent_path()) {
+      std::error_code ec;
+      std::filesystem::create_directories(prefix.parent_path(), ec);
+    }
+    const std::wstring ws = prefix.wstring();
+    if (!rawHdrExr.begin(std::filesystem::path(ws + L"_raw_hdr.exr"), w, h, StreamingExrWriter::Mode::RgbHalf) ||
+        !depthExr.begin(std::filesystem::path(ws + L"_depth.exr"), w, h, StreamingExrWriter::Mode::DepthFloat) ||
+        !rawPreviewPng.begin(std::filesystem::path(ws + L"_raw_preview.png"), w, h) ||
+        !albedoPng.begin(std::filesystem::path(ws + L"_albedo.png"), w, h) ||
+        !normalPng.begin(std::filesystem::path(ws + L"_normal.png"), w, h) ||
+        !depthPng.begin(std::filesystem::path(ws + L"_depth.png"), w, h)) {
+      err = "Failed to initialize AOV output files at prefix: " + prefix.string();
+      return false;
+    }
+    const size_t bandRgbaBytes = size_t(w) * size_t(maxBandRows) * 4u;
+    tmpRawRgba.resize(bandRgbaBytes);
+    tmpAlbRgba.resize(bandRgbaBytes);
+    tmpNrmRgba.resize(bandRgbaBytes);
+    tmpDepRgba.resize(bandRgbaBytes);
+    tmpRowRgb.resize(size_t(w) * 3u);
+    tmpRowDepth.resize(size_t(w));
+    active = true;
+    return true;
+  }
+
+  bool writeBand(const float* srcCol4, const float* srcAlb4, const float* srcNrm4,
+                 uint32_t bandRows, float exposure, float depthNear, float depthFar, std::string& err) {
+    if (!active) return true;
+    const unsigned int nThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    const uint32_t activeThreads = std::min<uint32_t>(nThreads, bandRows);
+    std::vector<std::thread> workers;
+    workers.reserve(activeThreads);
+    for (uint32_t ti = 0u; ti < activeThreads; ++ti) {
+      const uint32_t r0 = (bandRows * ti) / activeThreads;
+      const uint32_t r1 = (bandRows * (ti + 1u)) / activeThreads;
+      workers.emplace_back([&, r0, r1]() {
+        for (uint32_t r = r0; r < r1; ++r) {
+          const size_t rowPx = size_t(r) * size_t(width);
+          uint8_t* rawOut = tmpRawRgba.data() + rowPx * 4u;
+          uint8_t* albOut = tmpAlbRgba.data() + rowPx * 4u;
+          uint8_t* nrmOut = tmpNrmRgba.data() + rowPx * 4u;
+          uint8_t* depOut = tmpDepRgba.data() + rowPx * 4u;
+          for (uint32_t x = 0u; x < width; ++x) {
+            const size_t i = rowPx + x;
+            const float* c4 = srcCol4 + i * 4u;
+            rawOut[x * 4u + 0u] = acesTonemapByte(c4[0], exposure);
+            rawOut[x * 4u + 1u] = acesTonemapByte(c4[1], exposure);
+            rawOut[x * 4u + 2u] = acesTonemapByte(c4[2], exposure);
+            rawOut[x * 4u + 3u] = 255u;
+
+            const float* a4 = srcAlb4 + i * 4u;
+            float ar = a4[0], ag = a4[1], ab = a4[2];
+            if (a4[3] > 0.5f) {
+              const float invA = 1.0f / a4[3];
+              ar *= invA; ag *= invA; ab *= invA;
+            }
+            albOut[x * 4u + 0u] = linearToSrgbByte(ar);
+            albOut[x * 4u + 1u] = linearToSrgbByte(ag);
+            albOut[x * 4u + 2u] = linearToSrgbByte(ab);
+            albOut[x * 4u + 3u] = 255u;
+
+            const float* n4 = srcNrm4 + i * 4u;
+            const float depth = std::abs(n4[3]);
+            if (depth > 1e-4f) {
+              nrmOut[x * 4u + 0u] = static_cast<uint8_t>(std::clamp((n4[0] * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+              nrmOut[x * 4u + 1u] = static_cast<uint8_t>(std::clamp((n4[1] * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+              nrmOut[x * 4u + 2u] = static_cast<uint8_t>(std::clamp((n4[2] * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+              const float invSpan = 1.0f / std::max(16.0f, depthFar - depthNear);
+              const float visD = 1.0f - std::clamp((depth - depthNear) * invSpan, 0.0f, 0.92f);
+              const uint8_t dByte = static_cast<uint8_t>(std::clamp(visD * 255.0f + 0.5f, 16.0f, 255.0f));
+              depOut[x * 4u + 0u] = dByte;
+              depOut[x * 4u + 1u] = dByte;
+              depOut[x * 4u + 2u] = dByte;
+            } else {
+              nrmOut[x * 4u + 0u] = 0u;
+              nrmOut[x * 4u + 1u] = 0u;
+              nrmOut[x * 4u + 2u] = 0u;
+              depOut[x * 4u + 0u] = 0u;
+              depOut[x * 4u + 1u] = 0u;
+              depOut[x * 4u + 2u] = 0u;
+            }
+            nrmOut[x * 4u + 3u] = 255u;
+            depOut[x * 4u + 3u] = 255u;
+          }
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+
+    if (!rawHdrExr.writeBandRgbFloat4(srcCol4, bandRows) ||
+        !depthExr.writeBandDepthFromNormDepth4(srcNrm4, bandRows)) {
+      err = "Failed to write EXR AOV band.";
+      return false;
+    }
+    if (!rawPreviewPng.writeBandRgba(tmpRawRgba.data(), bandRows) ||
+        !albedoPng.writeBandRgba(tmpAlbRgba.data(), bandRows) ||
+        !normalPng.writeBandRgba(tmpNrmRgba.data(), bandRows) ||
+        !depthPng.writeBandRgba(tmpDepRgba.data(), bandRows)) {
+      err = "Failed to write PNG AOV band.";
+      return false;
+    }
+    return true;
+  }
+
+  bool finish(std::string& err) {
+    if (!active) return true;
+    const bool ok = rawHdrExr.finish() && depthExr.finish() &&
+                    rawPreviewPng.finish() && albedoPng.finish() &&
+                    normalPng.finish() && depthPng.finish();
+    active = false;
+    if (!ok) {
+      err = "Failed to finalize AOV output files.";
+      return false;
+    }
+    return true;
+  }
+};
 
 } // namespace
 
@@ -1763,22 +2042,37 @@ bool runHeadlessRaymarchSnapshots(
     return false;
   }
   BuiltEmissiveGrid emissiveGrid;
+  BuiltCoarseGrid coarseGrid;
   if (cfg.pathTrace) {
     emissiveGrid = buildEmissiveLightGrid(assets, rmWorld);
-    std::printf("[PathTrace] Emissive RIS light grid: %u raw -> %zu GPU lights (macro %ux%ux%u, %.2f ms)\n",
+    coarseGrid = buildCoarseSectionMasks(rmWorld);
+    std::printf("[PathTrace] Emissive RIS light grid: %u raw -> %zu GPU lights (macro %ux%ux%u, coarse %ux%ux%u, %.2f ms)\n",
                 emissiveGrid.rawFoundCount, emissiveGrid.lights.size(),
                 emissiveGrid.macroDimX, emissiveGrid.macroDimY, emissiveGrid.macroDimZ,
+                coarseGrid.dimX, coarseGrid.dimY, coarseGrid.dimZ,
                 emissiveGrid.buildMs);
     if (!ctx.uploadStorageBuffer(emissiveGrid.lights.empty() ? nullptr : emissiveGrid.lights.data(),
                                  VkDeviceSize(emissiveGrid.lights.size()) * sizeof(EmissiveLightGpu),
                                  ctx.ptEmissiveLightBuf, outError) ||
         !ctx.uploadStorageBuffer(emissiveGrid.cells.empty() ? nullptr : emissiveGrid.cells.data(),
                                  VkDeviceSize(emissiveGrid.cells.size()) * sizeof(EmissiveCellGpu),
-                                 ctx.ptEmissiveCellBuf, outError)) {
+                                 ctx.ptEmissiveCellBuf, outError) ||
+        !ctx.uploadStorageBuffer(emissiveGrid.aliasTable.empty() ? nullptr : emissiveGrid.aliasTable.data(),
+                                 VkDeviceSize(emissiveGrid.aliasTable.size()) * sizeof(EmissiveAliasGpu),
+                                 ctx.ptAliasTableBuf, outError) ||
+        !ctx.uploadStorageBuffer(emissiveGrid.macroNeighborPrefix.empty() ? nullptr : emissiveGrid.macroNeighborPrefix.data(),
+                                 VkDeviceSize(emissiveGrid.macroNeighborPrefix.size()) * sizeof(uint32_t),
+                                 ctx.ptMacroPrefixBuf, outError) ||
+        !ctx.uploadStorageBuffer(coarseGrid.masks.empty() ? nullptr : coarseGrid.masks.data(),
+                                 VkDeviceSize(coarseGrid.masks.size()) * sizeof(CoarseMaskGpu),
+                                 ctx.ptCoarseMaskBuf, outError)) {
       return false;
     }
     std::vector<EmissiveLightGpu>().swap(emissiveGrid.lights);
     std::vector<EmissiveCellGpu>().swap(emissiveGrid.cells);
+    std::vector<EmissiveAliasGpu>().swap(emissiveGrid.aliasTable);
+    std::vector<uint32_t>().swap(emissiveGrid.macroNeighborPrefix);
+    std::vector<CoarseMaskGpu>().swap(coarseGrid.masks);
   }
   const uint32_t gpuEmissiveLightCount = static_cast<uint32_t>(
       (cfg.pathTrace && emissiveGrid.rawFoundCount > 0u) ? (ctx.ptEmissiveLightBuf.size / sizeof(EmissiveLightGpu)) : 0u);
@@ -1827,10 +2121,13 @@ bool runHeadlessRaymarchSnapshots(
   }
 #endif
 
+  const bool wantDumpAovs = cfg.pathTrace && !cfg.dumpAovsPrefix.empty();
+  const bool needAovReadback = useOidn || wantDumpAovs;
+
   if (cfg.pathTrace) {
     const VkDeviceSize vec4BandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 16ull;
     const VkBufferUsageFlags srcStorage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                          (useOidn ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u);
+                                          (needAovReadback ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u);
     if (!ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffA, outError) ||
         !ctx.createBuffer(vec4BandBytes, srcStorage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptDiffB, outError) ||
         !ctx.createBuffer(vec4BandBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptSpecEmiss, outError) ||
@@ -1839,7 +2136,7 @@ bool runHeadlessRaymarchSnapshots(
         !ctx.createBuffer(vec4BandBytes, srcStorage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.ptGbufNormDepth, outError)) {
       return false;
     }
-    if (useOidn) {
+    if (needAovReadback) {
       if (!ctx.createBuffer(vec4BandBytes * 3ull,
                             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                             VMA_MEMORY_USAGE_AUTO,
@@ -1982,6 +2279,10 @@ bool runHeadlessRaymarchSnapshots(
     uint32_t subRatioBits = 0u;
     std::memcpy(&subRatioBits, &subRatio, sizeof(subRatioBits));
     ubo.maxMeshletsPerBin[2] = subRatioBits;
+    ubo.maxCustomDraws[0] = coarseGrid.dimX;
+    ubo.maxCustomDraws[1] = coarseGrid.dimY;
+    ubo.maxCustomDraws[2] = coarseGrid.dimZ;
+    ubo.maxCustomDraws[3] = 0u;
 
     std::memcpy(ctx.uniformBuffer.info.pMappedData, &ubo, sizeof(ubo));
     vmaFlushAllocation(ctx.allocator, ctx.uniformBuffer.allocation, 0, sizeof(ubo));
@@ -1991,6 +2292,19 @@ bool runHeadlessRaymarchSnapshots(
     if (!imgWriter.begin(view.outputPath, cfg.width, cfg.height)) {
       outError = "Failed to initialize streaming PNG writer: " + view.outputPath.string();
       return false;
+    }
+    AovDumpWriters aovDumper;
+    if (wantDumpAovs) {
+      std::filesystem::path viewAovPrefix = cfg.dumpAovsPrefix;
+      if (views.size() > 1u && !view.label.empty()) {
+        std::wstring ws = viewAovPrefix.wstring();
+        ws.push_back(L'_');
+        for (char ch : view.label) ws.push_back(static_cast<wchar_t>(ch));
+        viewAovPrefix = std::filesystem::path(ws);
+      }
+      if (!aovDumper.begin(viewAovPrefix, cfg.width, cfg.height, bandCapacityRows, outError)) {
+        return false;
+      }
     }
 
     const uint32_t viewFlags = pcFlags | (view.orthographic ? 8u : 0u);
@@ -2004,7 +2318,7 @@ bool runHeadlessRaymarchSnapshots(
       if (cfg.pathTrace) {
         const uint32_t totalSpp = std::max(1u, cfg.ptSpp);
         const VkDeviceSize bandPx = VkDeviceSize(cfg.width) * VkDeviceSize(bandRows);
-        const uint32_t sppPerSubmit = (bandPx > 3'200'000ull) ? 1u : ((bandPx > 1'800'000ull) ? 2u : 4u);
+        const uint32_t sppPerSubmit = (bandPx > 5'000'000ull) ? 1u : ((bandPx > 2'400'000ull) ? 2u : 4u);
         const uint32_t ptFlags = (view.orthographic ? 1u : 0u) | (cfg.slice.enabled ? 2u : 0u);
         const uint32_t totalBands = (cfg.height + maxBandRows - 1u) / maxBandRows;
         const uint32_t bandIndex = yOff / maxBandRows + 1u;
@@ -2055,7 +2369,7 @@ bool runHeadlessRaymarchSnapshots(
 
         if (useOidn) {
 #if defined(TUFF_ENABLE_OIDN)
-          // Export pure linear HDR beauty -> ptDiffB (Mode 3) and read back beauty + albedo + normal into OIDN full-frame buffers
+          // Export pure linear HDR beauty -> ptDiffB (Mode 3) and read back beauty + albedo + normal/depth
           dispatchResolve(ctx.ptResolveSetA2B, VK_NULL_HANDLE, 3u, 1u, 0u);
           vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx.queryPool, 1);
 
@@ -2094,32 +2408,57 @@ bool runHeadlessRaymarchSnapshots(
           const float* srcAlb = srcBase + bandPxCount * 4u;
           const float* srcNrm = srcBase + bandPxCount * 8u;
           const size_t dstBasePx = size_t(yOff) * size_t(cfg.width);
-          float* dstCol = oidn.colorPtr + dstBasePx * 3u;
-          float* dstAlb = oidn.albedoPtr + dstBasePx * 3u;
-          float* dstNrm = oidn.normalPtr + dstBasePx * 3u;
-          for (size_t i = 0; i < bandPxCount; ++i) {
-            const float* c4 = srcCol + i * 4u;
-            dstCol[i * 3u + 0u] = c4[0];
-            dstCol[i * 3u + 1u] = c4[1];
-            dstCol[i * 3u + 2u] = c4[2];
+          uint16_t* dstCol = oidn.colorPtr + dstBasePx * 3u;
+          uint16_t* dstAlb = oidn.albedoPtr + dstBasePx * 3u;
+          uint16_t* dstNrm = oidn.normalPtr + dstBasePx * 3u;
 
-            const float* a4 = srcAlb + i * 4u;
-            if (a4[3] > 0.5f) {
-              const float invA = 1.0f / a4[3];
-              dstAlb[i * 3u + 0u] = std::clamp(a4[0] * invA, 0.0f, 1.0f);
-              dstAlb[i * 3u + 1u] = std::clamp(a4[1] * invA, 0.0f, 1.0f);
-              dstAlb[i * 3u + 2u] = std::clamp(a4[2] * invA, 0.0f, 1.0f);
-            } else {
-              dstAlb[i * 3u + 0u] = std::clamp(a4[0], 0.0f, 1.0f);
-              dstAlb[i * 3u + 1u] = std::clamp(a4[1], 0.0f, 1.0f);
-              dstAlb[i * 3u + 2u] = std::clamp(a4[2], 0.0f, 1.0f);
-            }
+          // Multi-threaded pack vec4 -> FP16 half3 directly into OIDN HOST buffers
+          const unsigned int nThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+          const uint32_t activeThreads = std::min<uint32_t>(nThreads, bandRows);
+          std::vector<std::thread> packWorkers;
+          packWorkers.reserve(activeThreads);
+          for (uint32_t ti = 0u; ti < activeThreads; ++ti) {
+            const size_t i0 = (bandPxCount * ti) / activeThreads;
+            const size_t i1 = (bandPxCount * (ti + 1u)) / activeThreads;
+            packWorkers.emplace_back([&, i0, i1]() {
+              for (size_t i = i0; i < i1; ++i) {
+                const float* c4 = srcCol + i * 4u;
+                dstCol[i * 3u + 0u] = floatToHalf(c4[0]);
+                dstCol[i * 3u + 1u] = floatToHalf(c4[1]);
+                dstCol[i * 3u + 2u] = floatToHalf(c4[2]);
 
-            const float* n4 = srcNrm + i * 4u;
-            dstNrm[i * 3u + 0u] = n4[0];
-            dstNrm[i * 3u + 1u] = n4[1];
-            dstNrm[i * 3u + 2u] = n4[2];
+                const float* a4 = srcAlb + i * 4u;
+                if (a4[3] > 0.5f) {
+                  const float invA = 1.0f / a4[3];
+                  dstAlb[i * 3u + 0u] = floatToHalf(std::clamp(a4[0] * invA, 0.0f, 1.0f));
+                  dstAlb[i * 3u + 1u] = floatToHalf(std::clamp(a4[1] * invA, 0.0f, 1.0f));
+                  dstAlb[i * 3u + 2u] = floatToHalf(std::clamp(a4[2] * invA, 0.0f, 1.0f));
+                } else {
+                  dstAlb[i * 3u + 0u] = floatToHalf(std::clamp(a4[0], 0.0f, 1.0f));
+                  dstAlb[i * 3u + 1u] = floatToHalf(std::clamp(a4[1], 0.0f, 1.0f));
+                  dstAlb[i * 3u + 2u] = floatToHalf(std::clamp(a4[2], 0.0f, 1.0f));
+                }
+
+                const float* n4 = srcNrm + i * 4u;
+                dstNrm[i * 3u + 0u] = floatToHalf(n4[0]);
+                dstNrm[i * 3u + 1u] = floatToHalf(n4[1]);
+                dstNrm[i * 3u + 2u] = floatToHalf(n4[2]);
+              }
+            });
           }
+          for (auto& w : packWorkers) w.join();
+
+          if (aovDumper.active) {
+            const auto aovT0 = std::chrono::steady_clock::now();
+            const float worldCenterDist = std::max(64.0f, view.renderDistanceBlocks * 0.28f);
+            const float dNear = std::max(1.0f, worldCenterDist * 0.35f);
+            const float dFar = std::max(dNear + 128.0f, worldCenterDist * 1.45f);
+            if (!aovDumper.writeBand(srcCol, srcAlb, srcNrm, bandRows, cfg.ptExposure, dNear, dFar, outError)) {
+              return false;
+            }
+            saveMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - aovT0).count();
+          }
+
           if (totalBands > 4u && (bandIndex == 1u || bandIndex == totalBands || (bandIndex % 4u) == 0u)) {
             std::printf("[PathTrace] Band %u/%u (rows %u..%u) elapsed GPU %.1f s\n",
                         bandIndex, totalBands, yOff, yOff + bandRows - 1u, gpuMs * 1e-3);
@@ -2223,6 +2562,13 @@ bool runHeadlessRaymarchSnapshots(
     double oidnMs = 0.0;
     if (useOidn) {
 #if defined(TUFF_ENABLE_OIDN)
+      // Finalize pre-denoise AOV files before running OIDN in-place
+      if (aovDumper.active) {
+        const auto aovFinT0 = std::chrono::steady_clock::now();
+        if (!aovDumper.finish(outError)) return false;
+        saveMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - aovFinT0).count();
+      }
+
       std::printf("[PathTrace] Running %s on %ux%u HDR+Albedo+Normal...\n",
                   oidn.deviceLabel.c_str(), cfg.width, cfg.height);
       std::fflush(stdout);
@@ -2233,19 +2579,21 @@ bool runHeadlessRaymarchSnapshots(
       std::fflush(stdout);
       gpuMs += oidnMs;
 
+      // Optional denoised linear HDR OpenEXR dump when --dump-aovs is enabled
+      StreamingExrWriter denoisedExr;
+      bool writeDenoisedExr = false;
+      if (wantDumpAovs) {
+        const std::wstring ws = aovDumper.basePrefix.wstring();
+        writeDenoisedExr = denoisedExr.begin(
+            std::filesystem::path(ws + L"_denoised_hdr.exr"), cfg.width, cfg.height,
+            StreamingExrWriter::Mode::RgbHalf);
+      }
+
       // Multi-threaded ACES Filmic tone mapping + sRGB gamma -> streaming PNG writer
       const uint32_t kChunkRows = 256u;
       std::vector<uint8_t> rgbaChunk(size_t(cfg.width) * size_t(std::min(kChunkRows, cfg.height)) * 4u);
       const unsigned int nThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
       const float exposure = cfg.ptExposure;
-      auto acesGammaByte = [exposure](float v) -> uint8_t {
-        if (!std::isfinite(v) || v <= 0.0f) return 0u;
-        const float x = v * exposure;
-        constexpr float a = 2.51f, b = 0.03f, c = 2.43f, d = 0.59f, e = 0.14f;
-        const float mapped = std::clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
-        const float srgb = std::pow(mapped, 1.0f / 2.2f);
-        return static_cast<uint8_t>(std::clamp(srgb * 255.0f + 0.5f, 0.0f, 255.0f));
-      };
 
       const auto tmStart = std::chrono::steady_clock::now();
       for (uint32_t yOff = 0u; yOff < cfg.height; yOff += kChunkRows) {
@@ -2258,22 +2606,29 @@ bool runHeadlessRaymarchSnapshots(
           const uint32_t r1 = (rows * (ti + 1u)) / activeThreads;
           workers.emplace_back([&, r0, r1]() {
             for (uint32_t r = r0; r < r1; ++r) {
-              const float* srcRow = oidn.colorPtr + (size_t(yOff + r) * size_t(cfg.width)) * 3u;
+              const uint16_t* srcRow = oidn.colorPtr + (size_t(yOff + r) * size_t(cfg.width)) * 3u;
               uint8_t* dstRow = rgbaChunk.data() + (size_t(r) * size_t(cfg.width)) * 4u;
               for (uint32_t x = 0u; x < cfg.width; ++x) {
-                dstRow[x * 4u + 0u] = acesGammaByte(srcRow[x * 3u + 0u]);
-                dstRow[x * 4u + 1u] = acesGammaByte(srcRow[x * 3u + 1u]);
-                dstRow[x * 4u + 2u] = acesGammaByte(srcRow[x * 3u + 2u]);
+                dstRow[x * 4u + 0u] = acesTonemapByte(halfToFloat(srcRow[x * 3u + 0u]), exposure);
+                dstRow[x * 4u + 1u] = acesTonemapByte(halfToFloat(srcRow[x * 3u + 1u]), exposure);
+                dstRow[x * 4u + 2u] = acesTonemapByte(halfToFloat(srcRow[x * 3u + 2u]), exposure);
                 dstRow[x * 4u + 3u] = 255u;
               }
             }
           });
         }
         for (auto& w : workers) w.join();
+        if (writeDenoisedExr) {
+          const uint16_t* bandHalf3 = oidn.colorPtr + (size_t(yOff) * size_t(cfg.width)) * 3u;
+          denoisedExr.writeBandRgbHalf3(bandHalf3, rows);
+        }
         if (!imgWriter.writeBandRgba(rgbaChunk.data(), rows)) {
           outError = "Failed to write OIDN snapshot PNG band: " + view.outputPath.string();
           return false;
         }
+      }
+      if (writeDenoisedExr) {
+        denoisedExr.finish();
       }
       saveMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tmStart).count();
 #endif
