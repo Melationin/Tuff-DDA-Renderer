@@ -705,6 +705,7 @@ struct HeadlessCtx {
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t queueFamily = 0;
   bool hasGraphicsAndDynRendering = false;
+  bool hasMultiDrawIndirect = false;
   float timestampPeriodNs = 1.0f;
   VmaAllocator allocator = VK_NULL_HANDLE;
 
@@ -733,6 +734,7 @@ struct HeadlessCtx {
   AllocatedBuffer entityVertexBuffer;
   AllocatedBuffer entityIndexBuffer;
   AllocatedBuffer entityInstanceBuffer;
+  AllocatedBuffer entityIndirectBuffer;
   AllocatedImage entityTexImage;
   VkSampler entityTexSampler = VK_NULL_HANDLE;
   AllocatedImage entityColorMsaa;
@@ -825,6 +827,7 @@ struct HeadlessCtx {
     destroyImg(entityTexImage);
     destroyImg(blockTexImage);
     destroyImg(lightmapImage);
+    destroyBuf(entityIndirectBuffer);
     destroyBuf(entityInstanceBuffer);
     destroyBuf(entityIndexBuffer);
     destroyBuf(entityVertexBuffer);
@@ -1056,6 +1059,7 @@ struct HeadlessCtx {
       int64_t score = -1;
       bool hasAniso = false;
       bool hasGraphicsDyn = false;
+      bool hasMdi = false;
       float maxAniso = 1.0f;
       VkPhysicalDeviceProperties props{};
     } best{};
@@ -1129,6 +1133,8 @@ struct HeadlessCtx {
         best.score = score;
         best.hasAniso = (f2.features.samplerAnisotropy == VK_TRUE);
         best.hasGraphicsDyn = queueHasGraphics && (f13.dynamicRendering == VK_TRUE);
+        best.hasMdi = (f2.features.multiDrawIndirect == VK_TRUE) &&
+                      (f2.features.drawIndirectFirstInstance == VK_TRUE);
         best.maxAniso = best.hasAniso ? std::min(16.0f, props.limits.maxSamplerAnisotropy) : 1.0f;
         best.props = props;
       }
@@ -1142,6 +1148,7 @@ struct HeadlessCtx {
     physicalDevice = best.pd;
     queueFamily = best.qFamily;
     hasGraphicsAndDynRendering = best.hasGraphicsDyn;
+    hasMultiDrawIndirect = best.hasMdi;
     timestampPeriodNs = best.props.limits.timestampPeriod;
     outGpuName = best.props.deviceName;
 
@@ -1151,6 +1158,8 @@ struct HeadlessCtx {
 
     VkPhysicalDeviceFeatures enable10{};
     enable10.samplerAnisotropy = best.hasAniso ? VK_TRUE : VK_FALSE;
+    enable10.multiDrawIndirect = best.hasMdi ? VK_TRUE : VK_FALSE;
+    enable10.drawIndirectFirstInstance = best.hasMdi ? VK_TRUE : VK_FALSE;
 
     VkPhysicalDeviceFeatures2 featChain{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     featChain.features = enable10;
@@ -1554,7 +1563,20 @@ struct HeadlessCtx {
                                          uint32_t bandCapacityRows,
                                          const std::filesystem::path& shaderDir,
                                          std::string& error) {
-    // 1. Upload shared vertex, index, and instance buffers
+    // 1. Upload shared vertex, index, instance, and Multi-Draw Indirect command buffers
+    std::vector<VkDrawIndexedIndirectCommand> indirectCmds;
+    indirectCmds.reserve(scene.batches.size());
+    for (const auto& batch : scene.batches) {
+      const auto& tpl = scene.templates[batch.templateId];
+      VkDrawIndexedIndirectCommand ic{};
+      ic.indexCount = tpl.indexCount;
+      ic.instanceCount = batch.instanceCount;
+      ic.firstIndex = tpl.indexOffset;
+      ic.vertexOffset = static_cast<int32_t>(tpl.vertexOffset);
+      ic.firstInstance = batch.firstInstance;
+      indirectCmds.push_back(ic);
+    }
+
     if (!uploadDeviceBuffer(scene.vertices.data(),
                             VkDeviceSize(scene.vertices.size()) * sizeof(EntityVertex),
                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
@@ -1569,7 +1591,12 @@ struct HeadlessCtx {
                             VkDeviceSize(scene.instances.size()) * sizeof(EntityInstanceGpu),
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                             VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                            entityInstanceBuffer, error)) {
+                            entityInstanceBuffer, error) ||
+        !uploadDeviceBuffer(indirectCmds.data(),
+                            VkDeviceSize(indirectCmds.size()) * sizeof(VkDrawIndexedIndirectCommand),
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                            entityIndirectBuffer, error)) {
       return false;
     }
 
@@ -3150,11 +3177,18 @@ bool runHeadlessRaymarchSnapshots(
           const VkDeviceSize vOff = 0;
           vkCmdBindVertexBuffers(ctx.cmd, 0, 1, &ctx.entityVertexBuffer.buffer, &vOff);
           vkCmdBindIndexBuffer(ctx.cmd, ctx.entityIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-          for (const auto& batch : entityScene->batches) {
-            const auto& tpl = entityScene->templates[batch.templateId];
-            vkCmdDrawIndexed(ctx.cmd, tpl.indexCount, batch.instanceCount,
-                             tpl.indexOffset, static_cast<int32_t>(tpl.vertexOffset),
-                             batch.firstInstance);
+          if (ctx.hasMultiDrawIndirect) {
+            // Single Multi-Draw Indirect (MDI) draw call covering ALL entity templates & instances!
+            vkCmdDrawIndexedIndirect(ctx.cmd, ctx.entityIndirectBuffer.buffer, 0,
+                                     static_cast<uint32_t>(entityScene->batches.size()),
+                                     sizeof(VkDrawIndexedIndirectCommand));
+          } else {
+            for (const auto& batch : entityScene->batches) {
+              const auto& tpl = entityScene->templates[batch.templateId];
+              vkCmdDrawIndexed(ctx.cmd, tpl.indexCount, batch.instanceCount,
+                               tpl.indexOffset, static_cast<int32_t>(tpl.vertexOffset),
+                               batch.firstInstance);
+            }
           }
 
           vkCmdEndRendering(ctx.cmd);

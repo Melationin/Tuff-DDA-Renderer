@@ -1506,7 +1506,7 @@ EntityRenderScene buildEntityRenderScene(
   scene.texAtlas = atlas.finalize();
   scene.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-  std::printf("[EntityMesher] Parsed %u entities -> %zu GPU instances, %zu instanced draw calls (%zu templates, %u atlas layers, %zu verts, %zu indices, %.2f ms)\n",
+  std::printf("[EntityMesher] Parsed %u entities -> %zu GPU instances, 1 MDI draw call (%zu indirect batches, %zu templates, %u atlas layers, %zu verts, %zu indices, %.2f ms)\n",
               scene.parsedEntityCount,
               scene.instances.size(),
               scene.batches.size(),
