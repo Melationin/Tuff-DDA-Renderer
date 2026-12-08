@@ -83,9 +83,13 @@ layout(std430, set = 0, binding = 11) buffer AdaptAccumBuf {
 };
 
 layout(std430, set = 0, binding = 12) buffer AdaptQueueBuf {
-    uint adaptHeader[4]; // [0]=edgeCount, [1]=tier2Count (64 spp), [2..3]=reserved
-    uint adaptPixels[];  // packed (px | (localPy << 16))
+    uint adaptHeader[4]; // [0]=tier1Count, [1]=tier2Count, [2]=tier2Offset, [3]=reserved
+    uint adaptPixels[];  // [0..tier2Offset-1]=Tier1 queue, [tier2Offset..]=Tier2 queue
 };
+
+shared uint sT2Count;
+shared uint sT2Base;
+shared uint sT2Pixels[64];
 
 layout(push_constant) uniform PushConstants {
     int minSecX;
@@ -462,25 +466,22 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
         bool cullSame = ((meta >> 5u) & 1u) != 0u;
         vec3 roL = ro - vec3(gv);
         float bestT = 1e30;
-        bool gotHit = false;
+        uint bestQi = 0xFFFFFFFFu;
+        float bestA = 0.0;
+        float bestB = 0.0;
+        vec3 bestPHit = vec3(0.0);
         bool bestIsTrans = false;
-        HitInfo candHit;
-        candHit.hit = false;
+        bool bestHasTex = false;
+        vec4 bestTex = vec4(1.0);
 
+        // Lean geometric loop: load only 3 vertices (36 B vs 112 B), reject backfaces & misses first,
+        // defer neighbor culling until after hit, and defer UV differentials + 16x aniso texture fetch
+        // for all opaque quads (rPass == 0) until the single closest winning quad is known!
         for (uint qi = 0u; qi < quadCount; ++qi) {
-            BakedQuadGpu q = bakedQuads[quadOffset + qi];
-            uint qMeta = q.meta;
-            uint cullFace = qMeta & 7u;
-            if (cullFace < 6u) {
-                uint nbSid = sampleWorldVoxelState(gv + kNormals[cullFace]);
-                if (nbSid != 0u && ((((blocks[nbSid].meta >> 4u) & 1u) != 0u) || (cullSame && nbSid == stateId))) {
-                    continue;
-                }
-            }
-
-            vec3 p0 = vec3(q.pos[0],  q.pos[1],  q.pos[2]);
-            vec3 p1 = vec3(q.pos[3],  q.pos[4],  q.pos[5]);
-            vec3 p3 = vec3(q.pos[9],  q.pos[10], q.pos[11]);
+            uint qIdx = quadOffset + qi;
+            vec3 p0 = vec3(bakedQuads[qIdx].pos[0],  bakedQuads[qIdx].pos[1],  bakedQuads[qIdx].pos[2]);
+            vec3 p1 = vec3(bakedQuads[qIdx].pos[3],  bakedQuads[qIdx].pos[4],  bakedQuads[qIdx].pos[5]);
+            vec3 p3 = vec3(bakedQuads[qIdx].pos[9],  bakedQuads[qIdx].pos[10], bakedQuads[qIdx].pos[11]);
             vec3 e1 = p1 - p0;
             vec3 e2 = p3 - p0;
             vec3 nRaw = cross(e1, e2);
@@ -504,17 +505,77 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
             if (a < -1e-4 || a > 1.0001 || b < -1e-4 || b > 1.0001) {
                 continue;
             }
+
+            uint qMeta = bakedQuads[qIdx].meta;
+            uint cullFace = qMeta & 7u;
+            if (cullFace < 6u) {
+                uint nbSid = sampleWorldVoxelState(gv + kNormals[cullFace]);
+                if (nbSid != 0u && ((((blocks[nbSid].meta >> 4u) & 1u) != 0u) || (cullSame && nbSid == stateId))) {
+                    continue;
+                }
+            }
+
             a = clamp(a, 0.0, 1.0);
             b = clamp(b, 0.0, 1.0);
 
-            vec2 uv0 = vec2(q.uv[0], q.uv[1]);
-            vec2 uv1 = vec2(q.uv[2], q.uv[3]);
-            vec2 uv2 = vec2(q.uv[4], q.uv[5]);
-            vec2 uv3 = vec2(q.uv[6], q.uv[7]);
-            vec2 uv = mix(mix(uv0, uv1, a), mix(uv3, uv2, a), b);
+            uint rPass = (qMeta >> 6u) & 3u;
+            bool isOpaque = (rPass == 0u);
+            vec4 tex = vec4(1.0);
+            if (!isOpaque) {
+                vec2 uv0 = vec2(bakedQuads[qIdx].uv[0], bakedQuads[qIdx].uv[1]);
+                vec2 uv1 = vec2(bakedQuads[qIdx].uv[2], bakedQuads[qIdx].uv[3]);
+                vec2 uv2 = vec2(bakedQuads[qIdx].uv[4], bakedQuads[qIdx].uv[5]);
+                vec2 uv3 = vec2(bakedQuads[qIdx].uv[6], bakedQuads[qIdx].uv[7]);
+                vec2 uv = mix(mix(uv0, uv1, a), mix(uv3, uv2, a), b);
 
-            // Exact analytic UV differentials on arbitrary tilted 3D quad
-            float distScale = ((pc.flags & 8u) != 0u) ? 1.0 : tHit;
+                float distScale = ((pc.flags & 8u) != 0u) ? 1.0 : tHit;
+                vec3 dpDx = distScale * (rdDx - rd * (dot(rdDx, nRaw) / denom));
+                vec3 dpDy = distScale * (rdDy - rd * (dot(rdDy, nRaw) / denom));
+                vec3 gradA = cross(e2, nRaw) * invN2;
+                vec3 gradB = cross(nRaw, e1) * invN2;
+                vec2 dUvDa = uv1 - uv0;
+                vec2 dUvDb = uv3 - uv0;
+                vec2 dUdx = clamp(dUvDa * dot(dpDx, gradA) + dUvDb * dot(dpDx, gradB), vec2(-8.0), vec2(8.0));
+                vec2 dUdy = clamp(dUvDa * dot(dpDy, gradA) + dUvDb * dot(dpDy, gradB), vec2(-8.0), vec2(8.0));
+                tex = sampleSharpBlockTex(bakedQuads[qIdx].texLayer, uv, dUdx, dUdy);
+                if (rPass == 1u && tex.a < 0.5) {
+                    continue;
+                }
+                if (rPass == 2u && tex.a < 0.02) {
+                    continue;
+                }
+            }
+
+            bestT = tHit;
+            bestQi = qIdx;
+            bestA = a;
+            bestB = b;
+            bestPHit = pHit;
+            bestIsTrans = (rPass == 2u);
+            bestHasTex = !isOpaque;
+            bestTex = tex;
+        }
+        if (bestQi == 0xFFFFFFFFu) {
+            return false;
+        }
+
+        uint bMeta = bakedQuads[bestQi].meta;
+        if (!bestHasTex) {
+            vec3 p0 = vec3(bakedQuads[bestQi].pos[0],  bakedQuads[bestQi].pos[1],  bakedQuads[bestQi].pos[2]);
+            vec3 p1 = vec3(bakedQuads[bestQi].pos[3],  bakedQuads[bestQi].pos[4],  bakedQuads[bestQi].pos[5]);
+            vec3 p3 = vec3(bakedQuads[bestQi].pos[9],  bakedQuads[bestQi].pos[10], bakedQuads[bestQi].pos[11]);
+            vec3 e1 = p1 - p0;
+            vec3 e2 = p3 - p0;
+            vec3 nRaw = cross(e1, e2);
+            float invN2 = 1.0 / max(dot(nRaw, nRaw), 1e-10);
+            float denom = dot(rd, nRaw);
+            vec2 uv0 = vec2(bakedQuads[bestQi].uv[0], bakedQuads[bestQi].uv[1]);
+            vec2 uv1 = vec2(bakedQuads[bestQi].uv[2], bakedQuads[bestQi].uv[3]);
+            vec2 uv2 = vec2(bakedQuads[bestQi].uv[4], bakedQuads[bestQi].uv[5]);
+            vec2 uv3 = vec2(bakedQuads[bestQi].uv[6], bakedQuads[bestQi].uv[7]);
+            vec2 uv = mix(mix(uv0, uv1, bestA), mix(uv3, uv2, bestA), bestB);
+
+            float distScale = ((pc.flags & 8u) != 0u) ? 1.0 : bestT;
             vec3 dpDx = distScale * (rdDx - rd * (dot(rdDx, nRaw) / denom));
             vec3 dpDy = distScale * (rdDy - rd * (dot(rdDy, nRaw) / denom));
             vec3 gradA = cross(e2, nRaw) * invN2;
@@ -523,39 +584,24 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
             vec2 dUvDb = uv3 - uv0;
             vec2 dUdx = clamp(dUvDa * dot(dpDx, gradA) + dUvDb * dot(dpDx, gradB), vec2(-8.0), vec2(8.0));
             vec2 dUdy = clamp(dUvDa * dot(dpDy, gradA) + dUvDb * dot(dpDy, gradB), vec2(-8.0), vec2(8.0));
-            vec4 tex = sampleSharpBlockTex(q.texLayer, uv, dUdx, dUdy);
-
-            uint rPass = (qMeta >> 6u) & 3u;
-            bool isCutout = (rPass == 1u);
-            bool isTransQuad = (rPass == 2u);
-            if (isCutout && tex.a < 0.5) {
-                continue;
-            }
-            if (isTransQuad && tex.a < 0.02) {
-                continue;
-            }
-
-            uint shadeDir = (qMeta >> 3u) & 7u;
-            uint tMode = (qMeta >> 8u) & 7u;
-            uint fixTint = qMeta >> 16u;
-            vec3 tint = resolveTint(tMode, min(shadeDir, 5u), fixTint);
-
-            bestT = tHit;
-            gotHit = true;
-            bestIsTrans = isTransQuad;
-            candHit.hit = true;
-            candHit.isCustomOrCross = true;
-            candHit.isWater = false;
-            candHit.t = tHit;
-            candHit.dir = shadeDir;
-            candHit.stateId = stateId;
-            candHit.vox = gv;
-            candHit.localPos = clamp(pHit, 0.0, 1.0);
-            candHit.albedo = vec4(tex.rgb * tint, tex.a);
+            bestTex = sampleSharpBlockTex(bakedQuads[bestQi].texLayer, uv, dUdx, dUdy);
         }
-        if (!gotHit) {
-            return false;
-        }
+
+        uint shadeDir = (bMeta >> 3u) & 7u;
+        uint tMode = (bMeta >> 8u) & 7u;
+        uint fixTint = bMeta >> 16u;
+        vec3 tint = resolveTint(tMode, min(shadeDir, 5u), fixTint);
+
+        HitInfo candHit;
+        candHit.hit = true;
+        candHit.isCustomOrCross = true;
+        candHit.isWater = false;
+        candHit.t = bestT;
+        candHit.dir = shadeDir;
+        candHit.stateId = stateId;
+        candHit.vox = gv;
+        candHit.localPos = clamp(bestPHit, 0.0, 1.0);
+        candHit.albedo = vec4(bestTex.rgb * tint, bestTex.a);
         if (bestIsTrans) {
             bool cullSame = ((meta >> 5u) & 1u) != 0u;
             if (cullSame && stateId == ts.prevSid && candHit.t <= tVox + 1e-4) {
@@ -1332,14 +1378,26 @@ void progressiveSample(uint baseSeed, uint idx, out vec2 outOff, out float outW)
 void main() {
     vec2 invRes = vec2(1.0 / float(pc.width), 1.0 / float(pc.height));
     bool isAdaptP1 = (pc.flags & 32u) != 0u;
-    bool isAdaptP2 = (pc.flags & 64u) != 0u;
+    bool isAdaptP2 = (pc.flags & 64u) != 0u;  // Tier 1 compacted queue (4->16 or 16->64), compacts Tier 2
+    bool isAdaptP3 = (pc.flags & 128u) != 0u; // Tier 2 compacted queue (16->64 or 64->256), zero warp divergence!
     bool isUltraAdapt = (pc.ssaa >= 16u);
     float adaptBaseSpp = isUltraAdapt ? 16.0 : 4.0;
+    uint tier1Spp = isUltraAdapt ? 64u : 16u;
+    uint tier2Spp = isUltraAdapt ? 256u : 64u;
+
+    if (isAdaptP2) {
+        if (gl_LocalInvocationIndex == 0u) {
+            sT2Count = 0u;
+        }
+        barrier();
+    }
 
     uint px = 0u;
     uint localPy = 0u;
     uint py = 0u;
     uint outIdx = 0u;
+    uint packedPos = 0u;
+    bool activeThread = true;
 
     vec3 rgbSum = vec3(0.0);
     float weightSum = 0.0;
@@ -1349,15 +1407,39 @@ void main() {
     float totalSamples = 0.0;
 
     uint sStart = 0u;
-    uint sEnd = 1u;
+    uint sEnd = 0u;
     bool useProgressive = false;
 
     if (isAdaptP2) {
         uint qIdx = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
         if (qIdx >= adaptHeader[0]) {
+            activeThread = false;
+        } else {
+            packedPos = adaptPixels[qIdx];
+            px = packedPos & 0xFFFFu;
+            localPy = packedPos >> 16u;
+            py = localPy + pc.pad0;
+            outIdx = localPy * pc.width + px;
+
+            vec4 acc = adaptAccum[outIdx];
+            rgbSum = acc.xyz;
+            weightSum = acc.w;
+            vec4 oldDt = outDepthTrans[outIdx];
+            bestOpaqueZ = oldDt.x;
+            bestTransZ = oldDt.y;
+            transOverlaySum = unpackUnorm4x8(floatBitsToUint(oldDt.z)) * adaptBaseSpp;
+            totalSamples = adaptBaseSpp;
+
+            sStart = isUltraAdapt ? 16u : 4u;
+            sEnd = tier1Spp;
+            useProgressive = true;
+        }
+    } else if (isAdaptP3) {
+        uint qIdx = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+        if (qIdx >= adaptHeader[1]) {
             return;
         }
-        uint packedPos = adaptPixels[qIdx];
+        packedPos = adaptPixels[adaptHeader[2] + qIdx];
         px = packedPos & 0xFFFFu;
         localPy = packedPos >> 16u;
         py = localPy + pc.pad0;
@@ -1369,11 +1451,11 @@ void main() {
         vec4 oldDt = outDepthTrans[outIdx];
         bestOpaqueZ = oldDt.x;
         bestTransZ = oldDt.y;
-        transOverlaySum = unpackUnorm4x8(floatBitsToUint(oldDt.z)) * adaptBaseSpp;
-        totalSamples = adaptBaseSpp;
+        transOverlaySum = unpackUnorm4x8(floatBitsToUint(oldDt.z)) * float(tier1Spp);
+        totalSamples = float(tier1Spp);
 
-        sStart = isUltraAdapt ? 16u : 4u;
-        sEnd = isUltraAdapt ? 256u : ((pc.ssaa >= 8u) ? 64u : 16u);
+        sStart = tier1Spp;
+        sEnd = tier2Spp;
         useProgressive = true;
     } else {
         px = gl_GlobalInvocationID.x;
@@ -1416,7 +1498,7 @@ void main() {
 
     uint baseSeed = pcgHash(px * 1973u ^ py * 9277u ^ 0x9E3779B9u);
 
-    // Adaptive Pass 1 metrics & Pass 2 Welford online variance
+    // Adaptive Pass 1 metrics & Pass 2a Welford online variance
     vec3 srgbMin = vec3(1e9);
     vec3 srgbMax = vec3(-1e9);
     float tMin = 1e30;
@@ -1426,8 +1508,6 @@ void main() {
     bool dirChanged = false;
     vec3 wMean = vec3(0.0);
     vec3 wM2 = vec3(0.0);
-
-    uint p2CheckEnd = isUltraAdapt ? 64u : 16u;
 
     // Single unified traceSampleGeo call site -> eliminates 7x inlining register spill & boosts SM occupancy!
     for (uint s = sStart; s < sEnd; ++s) {
@@ -1485,22 +1565,41 @@ void main() {
                     dirChanged = true;
                 }
             }
-        } else if (isAdaptP2 && s < p2CheckEnd) {
+        } else if (isAdaptP2) {
             float fn = float(s - sStart + 1u);
             vec3 delta = cSrgb - wMean;
             wMean += delta / fn;
             wM2 += delta * (cSrgb - wMean);
-            if (s == p2CheckEnd - 1u) {
-                float nTracked = float(p2CheckEnd - sStart);
-                vec3 seTier = sqrt(max(wM2 / ((nTracked - 1.0) * float(p2CheckEnd)), vec3(0.0)));
-                float maxSe = max(seTier.r, max(seTier.g, seTier.b));
-                float seThresh = isUltraAdapt ? 0.0040 : 0.0085;
-                if ((!isUltraAdapt && pc.ssaa < 8u) || maxSe <= seThresh) {
-                    break;
-                }
-                atomicAdd(adaptHeader[1], 1u);
+        }
+    }
+
+    if (isAdaptP2) {
+        if (activeThread) {
+            vec4 avgTrans = clamp(transOverlaySum / max(totalSamples, 1.0), 0.0, 1.0);
+            outDepthTrans[outIdx] = vec4(bestOpaqueZ, bestTransZ, uintBitsToFloat(packUnorm4x8(avgTrans)), 0.0);
+
+            float nTracked = float(tier1Spp - sStart);
+            vec3 seTier = sqrt(max(wM2 / ((nTracked - 1.0) * float(tier1Spp)), vec3(0.0)));
+            float maxSe = max(seTier.r, max(seTier.g, seTier.b));
+            float seThresh = isUltraAdapt ? 0.0040 : 0.0085;
+            if (pc.ssaa >= 8u && maxSe > seThresh) {
+                adaptAccum[outIdx] = vec4(rgbSum, weightSum);
+                uint slot = atomicAdd(sT2Count, 1u);
+                sT2Pixels[slot] = packedPos;
+            } else {
+                vec3 avgRgb = clamp(linearToSrgb(rgbSum / max(weightSum, 1e-6)), 0.0, 1.0);
+                outRgba[outIdx] = packUnorm4x8(vec4(avgRgb, 1.0));
             }
         }
+        barrier();
+        if (gl_LocalInvocationIndex == 0u && sT2Count > 0u) {
+            sT2Base = atomicAdd(adaptHeader[1], sT2Count);
+        }
+        barrier();
+        if (gl_LocalInvocationIndex < sT2Count) {
+            adaptPixels[adaptHeader[2] + sT2Base + gl_LocalInvocationIndex] = sT2Pixels[gl_LocalInvocationIndex];
+        }
+        return;
     }
 
     vec3 avgRgb = clamp(linearToSrgb(rgbSum / max(weightSum, 1e-6)), 0.0, 1.0);

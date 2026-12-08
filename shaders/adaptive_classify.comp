@@ -11,21 +11,18 @@ layout(std430, set = 0, binding = 1) readonly buffer OutDepthBuf {
 };
 
 layout(std430, set = 0, binding = 2) buffer AdaptQueueBuf {
-    uint adaptHeader[4]; // [0]=edgeCount (>=16 spp), [1]=tier2Count (64 spp), [2..3]=reserved
-    uint adaptPixels[];  // packed (px | (localPy << 16))
+    uint adaptHeader[4]; // [0]=tier1Count, [1]=tier2Count, [2]=tier2Offset, [3]=reserved
+    uint adaptPixels[];  // [0..tier2Offset-1]=Tier1 queue, [tier2Offset..]=Tier2 queue
 };
 
 layout(std430, set = 0, binding = 3) writeonly buffer AdaptIndirectBuf {
-    uint groupCountX;
-    uint groupCountY;
-    uint groupCountZ;
-    uint pad0;
+    uvec4 indirectArgs[2]; // [0]=Tier1 DispatchIndirect, [1]=Tier2 DispatchIndirect
 };
 
 layout(push_constant) uniform ClassifyPC {
     uint width;
     uint bandRows;
-    uint mode; // 0 = classify + stream-compact, 1 = write DispatchIndirect args
+    uint mode; // 0 = classify + stream-compact, 1 = write Tier1 DispatchIndirect, 2 = write Tier2 DispatchIndirect
     float colorThresh;
 } pc;
 
@@ -37,10 +34,15 @@ void main() {
     if (pc.mode == 1u) {
         if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) {
             uint cnt = adaptHeader[0];
-            groupCountX = (cnt + 63u) / 64u;
-            groupCountY = 1u;
-            groupCountZ = 1u;
-            pad0 = 0u;
+            adaptHeader[2] = pc.width * pc.bandRows;
+            indirectArgs[0] = uvec4((cnt + 63u) / 64u, 1u, 1u, 0u);
+        }
+        return;
+    }
+    if (pc.mode == 2u) {
+        if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) {
+            uint cnt = adaptHeader[1];
+            indirectArgs[1] = uvec4((cnt + 63u) / 64u, 1u, 1u, 0u);
         }
         return;
     }

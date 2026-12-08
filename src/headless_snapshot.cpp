@@ -3076,7 +3076,7 @@ bool runHeadlessRaymarchSnapshots(
   const VkDeviceSize adaptAccumBytes =
       enableAdaptiveAa ? (VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 16ull) : 64ull;
   const VkDeviceSize adaptQueueBytes =
-      enableAdaptiveAa ? (16ull + VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 4ull) : 64ull;
+      enableAdaptiveAa ? (16ull + 2ull * VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 4ull) : 64ull;
   if (!ctx.createBuffer(sizeof(FrameUniforms),
                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                         VMA_MEMORY_USAGE_AUTO,
@@ -3106,7 +3106,7 @@ bool runHeadlessRaymarchSnapshots(
     return false;
   }
   if (enableAdaptiveAa) {
-    if (!ctx.createBuffer(16ull,
+    if (!ctx.createBuffer(32ull,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                           VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0,
                           ctx.adaptIndirectBuffer, outError) ||
@@ -3597,7 +3597,8 @@ bool runHeadlessRaymarchSnapshots(
                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
           cmdBufferBarrier(ctx.cmd, ctx.adaptAccumBuffer.buffer,
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 
           // Pass 2a: Classify (intra-pixel + 3x3 neighborhood) & stream-compact active edge pixels
           const AdaptiveClassifyPC cpc0{cfg.width, bandRows, 0u, 0.035f};
@@ -3617,6 +3618,10 @@ bool runHeadlessRaymarchSnapshots(
           vkCmdPushConstants(ctx.cmd, ctx.adaptClassifyPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc1), &cpc1);
           vkCmdDispatch(ctx.cmd, 1u, 1u, 1u);
 
+          cmdBufferBarrier(ctx.cmd, ctx.adaptQueueBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
           cmdBufferBarrier(ctx.cmd, ctx.adaptIndirectBuffer.buffer,
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
@@ -3628,7 +3633,7 @@ bool runHeadlessRaymarchSnapshots(
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 
-          // Pass 2b: Zero-divergence compacted progressive refinement (4 -> 16 -> 64 spp) via DispatchIndirect!
+          // Pass 2b: Tier-1 compacted progressive refinement (4->16 or 16->64 spp) + Tier-2 compaction
           const SnapshotPushConstants pcPass2{
               rmWorld.minSecX, rmWorld.minSecY, rmWorld.minSecZ,
               rmWorld.dimSecX, rmWorld.dimSecY, rmWorld.dimSecZ,
@@ -3643,6 +3648,55 @@ bool runHeadlessRaymarchSnapshots(
           vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipelineLayout, 0, 1, &ctx.descSet, 0, nullptr);
           vkCmdPushConstants(ctx.cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPass2), &pcPass2);
           vkCmdDispatchIndirect(ctx.cmd, ctx.adaptIndirectBuffer.buffer, 0);
+
+          if (clampedSsaa >= 8u) {
+            // Pass 2c: Write Tier-2 DispatchIndirect args (1 thread) & run Tier-2 compacted queue (16->64 or 64->256 spp)
+            // Zero 16-vs-64 warp divergence -> 100% SIMD occupancy!
+            cmdBufferBarrier(ctx.cmd, ctx.adaptQueueBuffer.buffer,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                             VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+            cmdBufferBarrier(ctx.cmd, ctx.adaptAccumBuffer.buffer,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            cmdBufferBarrier(ctx.cmd, ctx.entityDepthBuffer.buffer,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                             VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+            cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+
+            const AdaptiveClassifyPC cpc2{cfg.width, bandRows, 2u, 0.035f};
+            vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.adaptClassifyPipeline);
+            vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.adaptClassifyPipelineLayout,
+                                    0, 1, &ctx.adaptClassifySet, 0, nullptr);
+            vkCmdPushConstants(ctx.cmd, ctx.adaptClassifyPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc2), &cpc2);
+            vkCmdDispatch(ctx.cmd, 1u, 1u, 1u);
+
+            cmdBufferBarrier(ctx.cmd, ctx.adaptQueueBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+          cmdBufferBarrier(ctx.cmd, ctx.adaptIndirectBuffer.buffer,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+
+            const SnapshotPushConstants pcPass3{
+                rmWorld.minSecX, rmWorld.minSecY, rmWorld.minSecZ,
+                rmWorld.dimSecX, rmWorld.dimSecY, rmWorld.dimSecZ,
+                1024u,
+                viewFlags | 16u | 128u,
+                cfg.width,
+                cfg.height,
+                clampedSsaa,
+                yOff,
+            };
+            vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipeline);
+            vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipelineLayout, 0, 1, &ctx.descSet, 0, nullptr);
+            vkCmdPushConstants(ctx.cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPass3), &pcPass3);
+            vkCmdDispatchIndirect(ctx.cmd, ctx.adaptIndirectBuffer.buffer, 16);
+          }
 
           // Copy 16-byte telemetry header (edgeCount, tier2Count) to host readback
           cmdBufferBarrier(ctx.cmd, ctx.adaptQueueBuffer.buffer,
