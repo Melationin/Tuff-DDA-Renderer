@@ -41,7 +41,7 @@ void printUsage() {
             << "  --jar <client.jar>            Minecraft client JAR (textures & models; auto-detected if omitted)\n"
             << "  --backend <gpu|cpu>           Render engine: gpu (default, Vulkan Compute) or cpu (0 MB VRAM)\n"
             << "  --size <WxH>                  Output resolution (e.g. 3840x2160, 15360x8640; default: 3840x2160)\n"
-            << "  --ssaa <1|2|4>                Super-sampling per axis (default: 2 = 2x2 RGSS)\n"
+            << "  --ssaa <1|2|4|8>              Super-sampling per axis (default: 2 = 2x2 RGSS, 8 = 64 spp)\n"
             << "  --fov <deg>                   Vertical FOV in degrees 1..140 (default: 28.0)\n"
             << "  --pitch <deg>                 Camera pitch in degrees -85..85 (default: -27.5)\n"
             << "  --yaw <deg>                   Single-view azimuth in degrees (default: 45.0 = NE)\n"
@@ -164,8 +164,8 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
       const int s = std::stoi(utf8FromWide(v));
-      if (s != 1 && s != 2 && s != 4) {
-        err = "Invalid --ssaa (expected 1, 2, or 4): " + utf8FromWide(v);
+      if (s != 1 && s != 2 && s != 4 && s != 8) {
+        err = "Invalid --ssaa (expected 1, 2, 4, or 8): " + utf8FromWide(v);
         freeArgs();
         return false;
       }

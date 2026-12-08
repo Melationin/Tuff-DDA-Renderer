@@ -2645,6 +2645,10 @@ bool runHeadlessRaymarchSnapshots(
     const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (180ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
     maxBandRows = std::clamp(capByVram, 64u, 1080u);
   }
+  // Prevent Windows 2s TDR timeout on heavy 64-spp (8x8) dispatches at 4K+
+  if (!cfg.pathTrace && cfg.ssaa >= 8u) {
+    maxBandRows = std::min(maxBandRows, 180u);
+  }
   const uint32_t bandCapacityRows = std::min<uint32_t>(cfg.height, maxBandRows);
   const VkDeviceSize maxBandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 4ull;
   const VkDeviceSize entityDepthBytes =
@@ -2732,7 +2736,7 @@ bool runHeadlessRaymarchSnapshots(
       (cfg.enableSunShadow ? 1u : 0u) |
       (hasBrickLights ? 2u : 0u) |
       (cfg.volumetricTranslucent ? 4u : 0u);
-  const uint32_t clampedSsaa = (cfg.ssaa >= 4u) ? 4u : ((cfg.ssaa == 2u) ? 2u : 1u);
+  const uint32_t clampedSsaa = (cfg.ssaa >= 8u) ? 8u : ((cfg.ssaa >= 4u) ? 4u : ((cfg.ssaa == 2u) ? 2u : 1u));
 
   const uint32_t groupsX = (cfg.width + 7u) / 8u;
 
