@@ -74,8 +74,17 @@ layout(std430, set = 0, binding = 9) writeonly buffer OutPixelBuf {
     uint outRgba[];
 };
 
-layout(std430, set = 0, binding = 10) writeonly buffer OutDepthBuf {
-    vec4 outDepthTrans[]; // x=opaqueNdcZ, y=transFirstNdcZ, z=packed(ts.accum.rgb, ts.remain), w=0
+layout(std430, set = 0, binding = 10) buffer OutDepthBuf {
+    vec4 outDepthTrans[]; // x=opaqueNdcZ, y=transFirstNdcZ, z=packed(ts.accum.rgb, ts.remain), w=adaptiveIntraMetric
+};
+
+layout(std430, set = 0, binding = 11) buffer AdaptAccumBuf {
+    vec4 adaptAccum[]; // xyz=weighted linear rgbSum, w=weightSum (Pass 1 -> Pass 2 reuse)
+};
+
+layout(std430, set = 0, binding = 12) buffer AdaptQueueBuf {
+    uint adaptHeader[4]; // [0]=edgeCount, [1]=tier2Count (64 spp), [2..3]=reserved
+    uint adaptPixels[];  // packed (px | (localPy << 16))
 };
 
 layout(push_constant) uniform PushConstants {
@@ -1023,10 +1032,13 @@ vec3 rayDirForUv(vec2 uv) {
 }
 
 vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy,
-              out float outOpaqueNdcZ, out float outTransNdcZ, out vec4 outTransOverlay) {
+              out float outOpaqueNdcZ, out float outTransNdcZ, out vec4 outTransOverlay,
+              out uint outGeoDir, out float outHitT) {
     outOpaqueNdcZ = 0.0;
     outTransNdcZ = 0.0;
     outTransOverlay = vec4(0.0, 0.0, 0.0, 1.0);
+    outGeoDir = 255u;
+    outHitT = 0.0;
     if (pc.dimSecX == 0u || pc.dimSecY == 0u || pc.dimSecZ == 0u) {
         return evaluateSky(rd);
     }
@@ -1203,6 +1215,8 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy,
     }
     if (!hit.hit) {
         if (ts.firstT >= 0.0) {
+            outGeoDir = 16u;
+            outHitT = ts.firstT;
             vec3 relPos = (ro - baseRo) + rd * ts.firstT;
             float cylDist = max(length(relPos.xz), abs(relPos.y));
             float fogStart = ubo.fogColor.w;
@@ -1213,6 +1227,8 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy,
         }
         return skyRgb;
     }
+    outGeoDir = (hit.dir & 7u) | ((ts.firstT >= 0.0) ? 16u : 0u);
+    outHitT = hit.t;
     {
         vec3 opaqueRel = (ro - baseRo) + rd * hit.t;
         vec4 clipOp = ubo.viewProj * vec4(opaqueRel, 1.0);
@@ -1255,8 +1271,9 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy,
     return mix(composited, ubo.fogColor.rgb, fogFactor);
 }
 
-vec3 traceSample(vec2 uv, float diffScale,
-                 out float outOpaqueNdcZ, out float outTransNdcZ, out vec4 outTransOverlay) {
+vec3 traceSampleGeo(vec2 uv, float diffScale,
+                    out float outOpaqueNdcZ, out float outTransNdcZ, out vec4 outTransOverlay,
+                    out uint outGeoDir, out float outHitT) {
     vec3 baseRo = vec3(ubo.camSec.xyz - ivec3(pc.minSecX, pc.minSecY, pc.minSecZ)) * 16.0 + ubo.camFract.xyz;
     if ((pc.flags & 8u) != 0u) {
         vec2 ndc = uv * 2.0 - 1.0;
@@ -1268,12 +1285,19 @@ vec3 traceSample(vec2 uv, float diffScale,
         vec3 ro = baseRo + right * (ndc.x * halfH * aspect) - up * (ndc.y * halfH);
         vec3 dPdx = right * ((2.0 * halfH * aspect / float(pc.width)) * diffScale);
         vec3 dPdy = -up * ((2.0 * halfH / float(pc.height)) * diffScale);
-        return traceRay(ro, baseRo, fwd, dPdx, dPdy, outOpaqueNdcZ, outTransNdcZ, outTransOverlay);
+        return traceRay(ro, baseRo, fwd, dPdx, dPdy, outOpaqueNdcZ, outTransNdcZ, outTransOverlay, outGeoDir, outHitT);
     }
     vec3 rd = rayDirForUv(uv);
     vec3 rdDx = (rayDirForUv(uv + vec2(1.0 / float(pc.width), 0.0)) - rd) * diffScale;
     vec3 rdDy = (rayDirForUv(uv + vec2(0.0, 1.0 / float(pc.height))) - rd) * diffScale;
-    return traceRay(baseRo, baseRo, rd, rdDx, rdDy, outOpaqueNdcZ, outTransNdcZ, outTransOverlay);
+    return traceRay(baseRo, baseRo, rd, rdDx, rdDy, outOpaqueNdcZ, outTransNdcZ, outTransOverlay, outGeoDir, outHitT);
+}
+
+vec3 traceSample(vec2 uv, float diffScale,
+                 out float outOpaqueNdcZ, out float outTransNdcZ, out vec4 outTransOverlay) {
+    uint dummyDir;
+    float dummyT;
+    return traceSampleGeo(uv, diffScale, outOpaqueNdcZ, outTransNdcZ, outTransOverlay, dummyDir, dummyT);
 }
 
 float blackmanHarris1D(float u) {
@@ -1289,90 +1313,192 @@ uint pcgHash(uint v) {
     return (word >> 22u) ^ word;
 }
 
-void main() {
-    uint px = gl_GlobalInvocationID.x;
-    uint py = gl_GlobalInvocationID.y + pc.pad0;
-    if (px >= pc.width || py >= pc.height) {
-        return;
-    }
+void progressiveSample(uint baseSeed, uint idx, out vec2 outOff, out float outW) {
+    uint s0 = pcgHash(baseSeed ^ 0x517CC1B7u);
+    uint s1 = pcgHash(s0 ^ 0x85EBCA6Bu);
+    vec2 shift = vec2(float(s0 & 0xFFFFu), float(s1 & 0xFFFFu)) * (1.0 / 65536.0);
 
+    // 2D bit-reversed progressive ordering:
+    // idx 0..3 = exact 2x2 stratified, 0..15 = exact 4x4 stratified, 0..63 = exact 8x8 stratified!
+    uint bx = ((idx & 1u) << 2u) | ((idx & 4u) >> 1u) | ((idx & 16u) >> 4u);
+    uint by = ((idx & 2u) << 1u) | ((idx & 8u) >> 2u) | ((idx & 32u) >> 5u);
+
+    uint h0 = pcgHash(baseSeed ^ (idx * 747796405u + 1u));
+    uint h1 = pcgHash(h0 ^ 0x85EBCA6Bu);
+    vec2 jit = vec2(float(h0 & 0xFFFFu), float(h1 & 0xFFFFu)) * (1.0 / 65536.0);
+
+    vec2 u = fract(shift + (vec2(float(bx), float(by)) + jit) * 0.125);
+    outOff = (u - vec2(0.5)) * 1.5; // [-0.75, +0.75] px Blackman-Harris window
+    outW = blackmanHarris1D(u.x) * blackmanHarris1D(u.y);
+}
+
+void main() {
     vec2 invRes = vec2(1.0 / float(pc.width), 1.0 / float(pc.height));
+    bool isAdaptP1 = (pc.flags & 32u) != 0u;
+    bool isAdaptP2 = (pc.flags & 64u) != 0u;
+
+    uint px = 0u;
+    uint localPy = 0u;
+    uint py = 0u;
+    uint outIdx = 0u;
+
     vec3 rgbSum = vec3(0.0);
     float weightSum = 0.0;
-    float sampleCount = 1.0;
     float bestOpaqueZ = 0.0;
     float bestTransZ = 0.0;
     vec4 transOverlaySum = vec4(0.0);
+    float totalSamples = 0.0;
 
-    if (pc.ssaa <= 1u) {
-        vec2 uv = (vec2(float(px), float(py)) + vec2(0.5)) * invRes;
-        float sOpZ, sTrZ; vec4 sTrOv;
-        rgbSum = srgbToLinear(traceSample(uv, 1.0, sOpZ, sTrZ, sTrOv));
-        weightSum = 1.0;
-        bestOpaqueZ = sOpZ;
-        bestTransZ = sTrZ;
-        transOverlaySum = sTrOv;
-        sampleCount = 1.0;
-    } else if (pc.ssaa == 2u) {
-        const vec2 rgss4[4] = vec2[4](
-            vec2(0.25,  0.125),
-            vec2(0.875, 0.25),
-            vec2(0.125, 0.75),
-            vec2(0.75,  0.875)
-        );
-        for (int i = 0; i < 4; ++i) {
-            vec2 uv = (vec2(float(px), float(py)) + rgss4[i]) * invRes;
-            float sOpZ, sTrZ; vec4 sTrOv;
-            rgbSum += srgbToLinear(traceSample(uv, 0.5, sOpZ, sTrZ, sTrOv));
-            bestOpaqueZ = max(bestOpaqueZ, sOpZ);
-            bestTransZ = max(bestTransZ, sTrZ);
-            transOverlaySum += sTrOv;
+    uint sStart = 0u;
+    uint sEnd = 1u;
+    bool useProgressive = false;
+
+    if (isAdaptP2) {
+        uint qIdx = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+        if (qIdx >= adaptHeader[0]) {
+            return;
         }
-        weightSum = 4.0;
-        sampleCount = 4.0;
-    } else if (pc.ssaa == 4u) {
-        for (int sy = 0; sy < 4; ++sy) {
-            for (int sx = 0; sx < 4; ++sx) {
-                vec2 sub = vec2((float(sx) + 0.5) * 0.25, (float(sy) + 0.5) * 0.25);
-                vec2 uv = (vec2(float(px), float(py)) + sub) * invRes;
-                float sOpZ, sTrZ; vec4 sTrOv;
-                rgbSum += srgbToLinear(traceSample(uv, 0.25, sOpZ, sTrZ, sTrOv));
-                bestOpaqueZ = max(bestOpaqueZ, sOpZ);
-                bestTransZ = max(bestTransZ, sTrZ);
-                transOverlaySum += sTrOv;
-            }
-        }
-        weightSum = 16.0;
-        sampleCount = 16.0;
+        uint packedPos = adaptPixels[qIdx];
+        px = packedPos & 0xFFFFu;
+        localPy = packedPos >> 16u;
+        py = localPy + pc.pad0;
+        outIdx = localPy * pc.width + px;
+
+        vec4 acc = adaptAccum[outIdx];
+        rgbSum = acc.xyz;
+        weightSum = acc.w;
+        vec4 oldDt = outDepthTrans[outIdx];
+        bestOpaqueZ = oldDt.x;
+        bestTransZ = oldDt.y;
+        transOverlaySum = unpackUnorm4x8(floatBitsToUint(oldDt.z)) * 4.0;
+        totalSamples = 4.0;
+
+        sStart = 4u;
+        sEnd = (pc.ssaa >= 8u) ? 64u : 16u;
+        useProgressive = true;
     } else {
-        // 8x8 = 64 spp stratified jittered + 1.5px Blackman-Harris reconstruction filter (reference ceiling)
-        uint baseSeed = pcgHash(px * 1973u ^ py * 9277u ^ 0x9E3779B9u);
-        for (int sy = 0; sy < 8; ++sy) {
-            for (int sx = 0; sx < 8; ++sx) {
-                uint idx = uint(sy * 8 + sx);
-                uint h0 = pcgHash(baseSeed ^ (idx * 747796405u + 1u));
-                uint h1 = pcgHash(h0 ^ 0x85EBCA6Bu);
-                vec2 jit = vec2(float(h0 & 0xFFFFu), float(h1 & 0xFFFFu)) * (1.0 / 65536.0);
-                vec2 u = (vec2(float(sx), float(sy)) + jit) * 0.125;
-                vec2 off = (u - vec2(0.5)) * 1.5; // [-0.75, +0.75] px filter window
-                float w = blackmanHarris1D(u.x) * blackmanHarris1D(u.y);
-                vec2 uv = (vec2(float(px), float(py)) + vec2(0.5) + off) * invRes;
-                float sOpZ, sTrZ; vec4 sTrOv;
-                rgbSum += srgbToLinear(traceSample(uv, 0.25, sOpZ, sTrZ, sTrOv)) * w;
-                weightSum += w;
-                bestOpaqueZ = max(bestOpaqueZ, sOpZ);
-                bestTransZ = max(bestTransZ, sTrZ);
-                transOverlaySum += sTrOv;
-            }
+        px = gl_GlobalInvocationID.x;
+        localPy = gl_GlobalInvocationID.y;
+        py = localPy + pc.pad0;
+        if (px >= pc.width || py >= pc.height) {
+            return;
         }
-        sampleCount = 64.0;
+        outIdx = localPy * pc.width + px;
+
+        if (isAdaptP1) {
+            sStart = 0u;
+            sEnd = 4u;
+            useProgressive = true;
+        } else if (pc.ssaa <= 1u) {
+            sStart = 0u;
+            sEnd = 1u;
+        } else if (pc.ssaa == 2u) {
+            sStart = 0u;
+            sEnd = 4u;
+        } else if (pc.ssaa == 4u) {
+            sStart = 0u;
+            sEnd = 16u;
+        } else {
+            sStart = 0u;
+            sEnd = 64u;
+            useProgressive = true;
+        }
     }
 
-    uint outIdx = gl_GlobalInvocationID.y * pc.width + px;
+    const vec2 kRgss4[4] = vec2[4](
+        vec2(0.25,  0.125),
+        vec2(0.875, 0.25),
+        vec2(0.125, 0.75),
+        vec2(0.75,  0.875)
+    );
+
+    uint baseSeed = pcgHash(px * 1973u ^ py * 9277u ^ 0x9E3779B9u);
+
+    // Adaptive Pass 1 metrics & Pass 2 Welford online variance
+    vec3 srgbMin = vec3(1e9);
+    vec3 srgbMax = vec3(-1e9);
+    float tMin = 1e30;
+    float tMax = 0.0;
+    uint hitMask = 0u;
+    uint firstDir = 999u;
+    bool dirChanged = false;
+    vec3 wMean = vec3(0.0);
+    vec3 wM2 = vec3(0.0);
+
+    // Single unified traceSampleGeo call site -> eliminates 7x inlining register spill & boosts SM occupancy!
+    for (uint s = sStart; s < sEnd; ++s) {
+        vec2 subOff = vec2(0.0);
+        float w = 1.0;
+        float dScale = 1.0;
+        if (useProgressive) {
+            progressiveSample(baseSeed, s, subOff, w);
+            dScale = (isAdaptP1 && s < 4u) ? 0.5 : 0.25;
+        } else if (pc.ssaa == 2u) {
+            subOff = kRgss4[s] - vec2(0.5);
+            dScale = 0.5;
+        } else if (pc.ssaa == 4u) {
+            subOff = vec2((float(s & 3u) + 0.5) * 0.25 - 0.5,
+                          (float(s >> 2u) + 0.5) * 0.25 - 0.5);
+            dScale = 0.25;
+        }
+
+        vec2 uv = (vec2(float(px), float(py)) + vec2(0.5) + subOff) * invRes;
+        float sOpZ, sTrZ; vec4 sTrOv;
+        uint geoDir; float hitT;
+        vec3 cSrgb = clamp(traceSampleGeo(uv, dScale, sOpZ, sTrZ, sTrOv, geoDir, hitT), 0.0, 1.0);
+
+        rgbSum += srgbToLinear(cSrgb) * w;
+        weightSum += w;
+        bestOpaqueZ = max(bestOpaqueZ, sOpZ);
+        bestTransZ = max(bestTransZ, sTrZ);
+        transOverlaySum += sTrOv;
+        totalSamples += 1.0;
+
+        if (isAdaptP1) {
+            srgbMin = min(srgbMin, cSrgb);
+            srgbMax = max(srgbMax, cSrgb);
+            if (geoDir == 255u) {
+                hitMask |= 1u;
+            } else {
+                hitMask |= 2u;
+                tMin = min(tMin, hitT);
+                tMax = max(tMax, hitT);
+                if (firstDir == 999u) {
+                    firstDir = geoDir;
+                } else if (firstDir != geoDir) {
+                    dirChanged = true;
+                }
+            }
+        } else if (isAdaptP2 && s < 16u) {
+            float fn = float(s - 3u);
+            vec3 delta = cSrgb - wMean;
+            wMean += delta / fn;
+            wM2 += delta * (cSrgb - wMean);
+            if (s == 15u) {
+                vec3 se16 = sqrt(max(wM2 / (11.0 * 16.0), vec3(0.0)));
+                float maxSe = max(se16.r, max(se16.g, se16.b));
+                if (pc.ssaa < 8u || maxSe <= 0.0085) {
+                    break;
+                }
+                atomicAdd(adaptHeader[1], 1u);
+            }
+        }
+    }
+
     vec3 avgRgb = clamp(linearToSrgb(rgbSum / max(weightSum, 1e-6)), 0.0, 1.0);
     outRgba[outIdx] = packUnorm4x8(vec4(avgRgb, 1.0));
-    if ((pc.flags & 16u) != 0u) {
-        vec4 avgTrans = clamp(transOverlaySum / sampleCount, 0.0, 1.0);
+
+    if (isAdaptP1) {
+        vec3 spread3 = srgbMax - srgbMin;
+        float colorSpread = max(spread3.r, max(spread3.g, spread3.b));
+        bool geoJump = ((hitMask & 3u) == 3u) || dirChanged ||
+                       ((hitMask & 2u) != 0u && (tMax - tMin) > max(0.35, 0.03 * tMin));
+        adaptAccum[outIdx] = vec4(rgbSum, weightSum);
+        vec4 avgTrans = clamp(transOverlaySum * 0.25, 0.0, 1.0);
+        outDepthTrans[outIdx] = vec4(bestOpaqueZ, bestTransZ, uintBitsToFloat(packUnorm4x8(avgTrans)),
+                                     colorSpread + (geoJump ? 10.0 : 0.0));
+    } else if ((pc.flags & 16u) != 0u) {
+        vec4 avgTrans = clamp(transOverlaySum / max(totalSamples, 1.0), 0.0, 1.0);
         outDepthTrans[outIdx] = vec4(bestOpaqueZ, bestTransZ, uintBitsToFloat(packUnorm4x8(avgTrans)), 0.0);
     }
 }

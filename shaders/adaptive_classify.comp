@@ -1,0 +1,106 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer OutPixelBuf {
+    uint outRgba[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer OutDepthBuf {
+    vec4 outDepthTrans[]; // x=opaqueNdcZ, y=transFirstNdcZ, z=packedTrans, w=intraSpread (+10 if geoJump)
+};
+
+layout(std430, set = 0, binding = 2) buffer AdaptQueueBuf {
+    uint adaptHeader[4]; // [0]=edgeCount (>=16 spp), [1]=tier2Count (64 spp), [2..3]=reserved
+    uint adaptPixels[];  // packed (px | (localPy << 16))
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer AdaptIndirectBuf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+    uint pad0;
+};
+
+layout(push_constant) uniform ClassifyPC {
+    uint width;
+    uint bandRows;
+    uint mode; // 0 = classify + stream-compact, 1 = write DispatchIndirect args
+    float colorThresh;
+} pc;
+
+shared uint sWgCount;
+shared uint sWgBase;
+shared uint sWgPixels[64];
+
+void main() {
+    if (pc.mode == 1u) {
+        if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) {
+            uint cnt = adaptHeader[0];
+            groupCountX = (cnt + 63u) / 64u;
+            groupCountY = 1u;
+            groupCountZ = 1u;
+            pad0 = 0u;
+        }
+        return;
+    }
+
+    if (gl_LocalInvocationIndex == 0u) {
+        sWgCount = 0u;
+    }
+    barrier();
+
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y;
+    bool refine = false;
+
+    if (px < pc.width && py < pc.bandRows) {
+        uint idx = py * pc.width + px;
+        vec4 dt0 = outDepthTrans[idx];
+        float intraRaw = dt0.w;
+        refine = (intraRaw >= 10.0) || (intraRaw > pc.colorThresh);
+
+        if (!refine) {
+            vec3 c0 = unpackUnorm4x8(outRgba[idx]).rgb;
+            float d0 = dt0.x;
+            float nbrColorThresh = pc.colorThresh * 1.25;
+            // 3x3 neighborhood contrast + depth jump catches thin sub-pixel lines missed by all 4 base rays
+            for (int dy = -1; dy <= 1 && !refine; ++dy) {
+                int ny = clamp(int(py) + dy, 0, int(pc.bandRows) - 1);
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int nx = clamp(int(px) + dx, 0, int(pc.width) - 1);
+                    uint nIdx = uint(ny) * pc.width + uint(nx);
+                    vec3 cn = unpackUnorm4x8(outRgba[nIdx]).rgb;
+                    vec3 dc = abs(cn - c0);
+                    if (max(dc.r, max(dc.g, dc.b)) > nbrColorThresh) {
+                        refine = true;
+                        break;
+                    }
+                    float dn = outDepthTrans[nIdx].x;
+                    if ((d0 == 0.0) != (dn == 0.0) || abs(dn - d0) > max(d0, dn) * 0.04) {
+                        refine = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Workgroup-coherent stream compaction: keeps every 8x8 tile's edge pixels contiguous in adaptPixels[]
+    // so Pass-2 warps share L1/L2 brick caches and converge together with 64x less global atomic contention!
+    if (refine) {
+        uint lSlot = atomicAdd(sWgCount, 1u);
+        sWgPixels[lSlot] = (px & 0xFFFFu) | ((py & 0xFFFFu) << 16u);
+    }
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u && sWgCount > 0u) {
+        sWgBase = atomicAdd(adaptHeader[0], sWgCount);
+    }
+    barrier();
+
+    if (gl_LocalInvocationIndex < sWgCount) {
+        adaptPixels[sWgBase + gl_LocalInvocationIndex] = sWgPixels[gl_LocalInvocationIndex];
+    }
+}

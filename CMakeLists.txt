@@ -59,6 +59,7 @@ endif()
 # Compile GPU DDA + Path Tracer + Denoise/Resolve compute shaders
 set(DDA_SHADER_LIST
   raymarch_snapshot.comp
+  adaptive_classify.comp
   pathtrace_snapshot.comp
   pathtrace_resolve.comp
   entity_seed.vert

@@ -25,7 +25,8 @@ struct SnapshotView {
 struct HeadlessSnapshotConfig {
   uint32_t width = 3840;
   uint32_t height = 2160;
-  uint32_t ssaa = 2; // 1, 2 (2x2 RGSS), or 4 (4x4 stratified)
+  uint32_t ssaa = 2; // 1, 2 (2x2 RGSS), 4 (4x4), or 8 (8x8 = 64 spp)
+  bool adaptiveAa = false; // GPU 2-pass adaptive SSAA (4 -> 16 -> 64 spp)
   float timeOfDay = 0.25f;
   bool enableSunShadow = false;
   bool volumetricTranslucent = false;

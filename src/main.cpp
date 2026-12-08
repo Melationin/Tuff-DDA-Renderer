@@ -42,6 +42,7 @@ void printUsage() {
             << "  --backend <gpu|cpu>           Render engine: gpu (default, Vulkan Compute) or cpu (0 MB VRAM)\n"
             << "  --size <WxH>                  Output resolution (e.g. 3840x2160, 15360x8640; default: 3840x2160)\n"
             << "  --ssaa <1|2|4|8>              Super-sampling per axis (default: 2 = 2x2 RGSS, 8 = 64 spp)\n"
+            << "  --adaptive                    GPU 2-pass adaptive SSAA (4 -> 16 -> 64 spp, Blackman-Harris)\n"
             << "  --fov <deg>                   Vertical FOV in degrees 1..140 (default: 28.0)\n"
             << "  --pitch <deg>                 Camera pitch in degrees -85..85 (default: -27.5)\n"
             << "  --yaw <deg>                   Single-view azimuth in degrees (default: 45.0 = NE)\n"
@@ -106,6 +107,7 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
   }
   auto freeArgs = [&]() { LocalFree(wargv); };
 
+  bool ssaaExplicit = false;
   for (int i = 1; i < wargc; ++i) {
     const std::wstring warg(wargv[i]);
     const std::string arg = utf8FromWide(warg);
@@ -170,6 +172,12 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
         return false;
       }
       opts.ssaa = static_cast<uint32_t>(s);
+      ssaaExplicit = true;
+    } else if (arg == "--adaptive" || arg == "--adaptive-ssaa") {
+      opts.adaptiveAa = true;
+      if (!ssaaExplicit) {
+        opts.ssaa = 8u;
+      }
     } else if (arg == "--fov") {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
@@ -361,7 +369,9 @@ int main() {
             << "\n"
             << "Output      : " << res.width << "x" << res.height
             << (opts.pathTrace ? (" (" + std::to_string(opts.ptSpp) + " spp, ")
-                               : (" (" + std::to_string(opts.ssaa) + "x" + std::to_string(opts.ssaa) + " SSAA, "))
+                               : (opts.adaptiveAa
+                                      ? (" (Adaptive 4->" + std::to_string(opts.ssaa * opts.ssaa) + " spp, ")
+                                      : (" (" + std::to_string(opts.ssaa) + "x" + std::to_string(opts.ssaa) + " SSAA, ")))
             << res.viewCount << " views)\n"
             << "Projection  : "
             << (opts.orthographic ? "Orthographic" : "Perspective")
