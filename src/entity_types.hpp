@@ -62,6 +62,29 @@ struct SchematicEntity {
   bool hasCustomPose = false;
 };
 
+// Parsed sign face text (MC 1.20+ front_text/back_text and legacy Text1..Text4).
+struct SignFaceText {
+  std::array<std::string, 4> lines{};
+  std::string color = "black";
+  bool glowing = false;
+
+  bool hasAnyText() const noexcept {
+    for (const auto& s : lines) {
+      if (!s.empty()) return true;
+    }
+    return false;
+  }
+};
+
+// Parsed sign / hanging_sign block entity from TileEntities.
+struct SchematicSign {
+  int32_t x = 0;
+  int32_t y = 0;
+  int32_t z = 0;
+  SignFaceText front{};
+  SignFaceText back{};
+};
+
 // Vertex format for shared entity mesh templates (32 bytes).
 struct EntityVertex {
   float pos[3];    // Local template-space position in blocks

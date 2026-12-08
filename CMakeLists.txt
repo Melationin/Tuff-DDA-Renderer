@@ -125,6 +125,7 @@ target_link_libraries(dda_renderer_lib PUBLIC
   "${DDA_VULKAN_SDK}/Lib/vulkan-1.lib"
   ole32
   windowscodecs
+  gdi32
   psapi
 )
 if(MSVC)

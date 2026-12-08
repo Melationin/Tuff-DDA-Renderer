@@ -10,6 +10,7 @@
 #include <psapi.h>
 
 #include "zlib_compat.hpp"
+#include "json_lite.hpp"
 
 #include <algorithm>
 #include <array>
@@ -651,6 +652,133 @@ bool parseEntityCompound(ZlibFileStream& s,
     }
   }
   return !out.id.empty() && hasPos;
+}
+
+void collectPlainTextFromJson(const json::Value& v, std::string& out) {
+  if (v.isString()) {
+    out += v.asString();
+    return;
+  }
+  if (v.isArray()) {
+    for (const auto& elem : v.asArray()) {
+      collectPlainTextFromJson(elem, out);
+    }
+    return;
+  }
+  if (v.isObject()) {
+    if (const json::Value* txt = v.find("text"); txt && txt->isString()) {
+      out += txt->asString();
+    }
+    if (const json::Value* extra = v.find("extra"); extra) {
+      collectPlainTextFromJson(*extra, out);
+    }
+  }
+}
+
+std::string extractSignLinePlainText(const std::string& raw) {
+  if (raw.empty()) return {};
+  // Fast check: plain non-JSON string (MC 1.21.5+ SNBT/plain text lines)
+  size_t first = 0;
+  while (first < raw.size() && (raw[first] == ' ' || raw[first] == '\t' || raw[first] == '\r' || raw[first] == '\n')) {
+    ++first;
+  }
+  if (first >= raw.size()) return {};
+  const char c0 = raw[first];
+  if (c0 != '{' && c0 != '[' && c0 != '"') {
+    return raw;
+  }
+  json::Value parsed;
+  if (!json::parse(raw, parsed)) {
+    return raw;
+  }
+  std::string out;
+  collectPlainTextFromJson(parsed, out);
+  return out;
+}
+
+void parseSignTextCompound(ZlibFileStream& s, SignFaceText& out, std::string& keyBuf, std::string& valBuf) {
+  while (true) {
+    const uint8_t t = s.readU8();
+    if (t == 0u) break;
+    s.readString(keyBuf);
+    if (keyBuf == "color" && t == 8u) {
+      s.readString(out.color);
+    } else if (keyBuf == "has_glowing_text" && ZlibFileStream::isIntType(t)) {
+      out.glowing = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "messages" && t == 9u) {
+      const uint8_t et = s.readU8();
+      const int32_t cnt = s.readI32();
+      if (cnt < 0) throw StreamError("Negative sign messages list length");
+      for (int32_t i = 0; i < cnt; ++i) {
+        if (et == 8u) {
+          s.readString(valBuf);
+          if (i < 4) out.lines[static_cast<size_t>(i)] = extractSignLinePlainText(valBuf);
+        } else if (et == 10u) {
+          // MC 1.21.5+ structured NBT text component compound {text:"..."}
+          std::string lineTxt;
+          while (true) {
+            const uint8_t ct = s.readU8();
+            if (ct == 0u) break;
+            s.readString(keyBuf);
+            if (keyBuf == "text" && ct == 8u) {
+              s.readString(valBuf);
+              lineTxt += valBuf;
+            } else {
+              s.skipPayload(ct, 5);
+            }
+          }
+          if (i < 4) out.lines[static_cast<size_t>(i)] = std::move(lineTxt);
+        } else {
+          s.skipPayload(et, 4);
+        }
+      }
+    } else {
+      s.skipPayload(t, 4);
+    }
+  }
+}
+
+bool parseTileEntitySignCompound(ZlibFileStream& s,
+                                 SchematicSign& out,
+                                 std::string& keyBuf,
+                                 std::string& valBuf) {
+  out = SchematicSign{};
+  std::string teId;
+  bool hx = false, hy = false, hz = false;
+  while (true) {
+    const uint8_t t = s.readU8();
+    if (t == 0u) break;
+    s.readString(keyBuf);
+    if (keyBuf == "id" && t == 8u) {
+      s.readString(teId);
+    } else if (keyBuf == "x" && ZlibFileStream::isIntType(t)) {
+      out.x = static_cast<int32_t>(s.readIntByType(t));
+      hx = true;
+    } else if (keyBuf == "y" && ZlibFileStream::isIntType(t)) {
+      out.y = static_cast<int32_t>(s.readIntByType(t));
+      hy = true;
+    } else if (keyBuf == "z" && ZlibFileStream::isIntType(t)) {
+      out.z = static_cast<int32_t>(s.readIntByType(t));
+      hz = true;
+    } else if (keyBuf == "front_text" && t == 10u) {
+      parseSignTextCompound(s, out.front, keyBuf, valBuf);
+    } else if (keyBuf == "back_text" && t == 10u) {
+      parseSignTextCompound(s, out.back, keyBuf, valBuf);
+    } else if (keyBuf == "Color" && t == 8u) {
+      s.readString(out.front.color);
+    } else if (keyBuf == "GlowingText" && ZlibFileStream::isIntType(t)) {
+      out.front.glowing = (s.readIntByType(t) != 0);
+    } else if ((keyBuf == "Text1" || keyBuf == "Text2" || keyBuf == "Text3" || keyBuf == "Text4") && t == 8u) {
+      const size_t idx = static_cast<size_t>(keyBuf[4] - '1');
+      s.readString(valBuf);
+      out.front.lines[idx] = extractSignLinePlainText(valBuf);
+    } else {
+      s.skipPayload(t, 3);
+    }
+  }
+  if (!hx || !hy || !hz) return false;
+  if (teId.find("sign") == std::string::npos) return false;
+  return out.front.hasAnyText() || out.back.hasAnyText();
 }
 
 // Compact pre-packed DDA brick produced directly by region worker threads (no PackedSection copy).
@@ -1295,6 +1423,7 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
           RegionJob job{};
           bool hasPos = false, hasSize = false, hasStates = false;
           std::vector<SchematicEntity> regionEntities;
+          std::vector<SchematicSign> regionSigns;
 
           while (true) {
             const uint8_t ft = stream.readU8();
@@ -1341,13 +1470,27 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
                   stream.skipPayload(et, 3);
                 }
               }
+            } else if (keyBuf == "TileEntities" && ft == 9u) {
+              const uint8_t et = stream.readU8();
+              const int32_t count = stream.readI32();
+              if (count < 0) throw StreamError("Negative TileEntities list length");
+              for (int32_t i = 0; i < count; ++i) {
+                if (et == 10u) {
+                  SchematicSign sign;
+                  if (parseTileEntitySignCompound(stream, sign, keyBuf, valBuf)) {
+                    regionSigns.push_back(std::move(sign));
+                  }
+                } else {
+                  stream.skipPayload(et, 3);
+                }
+              }
             } else {
-              // Skip TileEntities, PendingBlockTicks, PendingFluidTicks directly in stream
+              // Skip PendingBlockTicks, PendingFluidTicks directly in stream
               stream.skipPayload(ft, 2);
             }
           }
 
-          if (hasPos && hasSize && !regionEntities.empty()) {
+          if (hasPos && hasSize && (!regionEntities.empty() || !regionSigns.empty())) {
             const int32_t loX = job.ox + ((job.sx < 0) ? (job.sx + 1) : 0);
             const int32_t loY = job.oy + ((job.sy < 0) ? (job.sy + 1) : 0);
             const int32_t loZ = job.oz + ((job.sz < 0) ? (job.sz + 1) : 0);
@@ -1361,6 +1504,12 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
                 ent.tileZ += loZ;
               }
               outMeta.entities.push_back(std::move(ent));
+            }
+            for (auto& sign : regionSigns) {
+              sign.x += loX;
+              sign.y += loY;
+              sign.z += loZ;
+              outMeta.signs.push_back(std::move(sign));
             }
           }
 

@@ -1,5 +1,13 @@
 #include "entity_mesher.hpp"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #define GLM_FORCE_RADIANS
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -228,6 +236,21 @@ public:
     out.layerCount = layerCount_;
     out.rgbaLayers = std::move(rgbaLayers_);
     return out;
+  }
+
+  // Allocate a blank transparent 128x128 layer for dynamic glyph packing and return its layer index.
+  uint32_t allocateBlankLayer() {
+    const uint32_t layerIdx = layerCount_++;
+    rgbaLayers_.resize(size_t(layerCount_) * kAtlasSize * kAtlasSize * 4u, 0u);
+    return layerIdx;
+  }
+
+  uint8_t* layerPixels(uint32_t layerIdx) {
+    return rgbaLayers_.data() + size_t(layerIdx) * kAtlasSize * kAtlasSize * 4u;
+  }
+
+  const uint8_t* layerPixels(uint32_t layerIdx) const {
+    return rgbaLayers_.data() + size_t(layerIdx) * kAtlasSize * kAtlasSize * 4u;
   }
 
 private:
@@ -967,6 +990,376 @@ struct alignas(16) PendingInstance {
   uint32_t pad[3]{};
 };
 
+// ============================================================================
+// Vanilla Bitmap (ascii.png) + Windows GDI Unicode/CJK Sign Font Atlas
+// ============================================================================
+struct GlyphMetric {
+  uint32_t layer = 0;
+  float uvRect[4]{0.0f, 0.0f, 0.0f, 0.0f};
+  float quadW = 8.0f;    // width in MC font pixels
+  float quadH = 8.0f;    // height in MC font pixels
+  float advance = 4.0f;  // horizontal cursor advance in MC font pixels
+  bool drawable = false;
+};
+
+class SignFontAtlas {
+public:
+  explicit SignFontAtlas(EntityAtlasBuilder& atlas, const JarArchive& jar)
+      : atlas_(atlas), jar_(jar) {}
+
+  ~SignFontAtlas() {
+    if (gdiFont_) DeleteObject(gdiFont_);
+    if (gdiBmp_) DeleteObject(gdiBmp_);
+    if (gdiDc_) DeleteDC(gdiDc_);
+  }
+
+  void ensureAsciiLoaded() {
+    if (asciiReady_) return;
+    asciiReady_ = true;
+    const TexSlice asciiSlice = atlas_.loadFromJar("assets/minecraft/textures/font/ascii.png", 255, 255, 255);
+    asciiLayer_ = asciiSlice.layer;
+    const uint8_t* px = atlas_.layerPixels(asciiLayer_);
+
+    // Space (32) = 4 font px advance, not drawn
+    GlyphMetric sp{};
+    sp.advance = 4.0f;
+    sp.drawable = false;
+    cache_[32u] = sp;
+
+    // Scan each 8x8 glyph cell in 128x128 ascii.png for exact vanilla proportional width!
+    for (uint32_t cp = 33u; cp <= 126u; ++cp) {
+      const uint32_t col = cp & 15u;
+      const uint32_t row = (cp >> 4u) & 15u;
+      const uint32_t x0 = col * 8u;
+      const uint32_t y0 = row * 8u;
+
+      int rightMost = -1;
+      for (int cx = 7; cx >= 0; --cx) {
+        bool anyOpaque = false;
+        for (uint32_t cy = 0u; cy < 8u; ++cy) {
+          const uint8_t a = px[(size_t(y0 + cy) * kAtlasSize + (x0 + static_cast<uint32_t>(cx))) * 4u + 3u];
+          if (a >= 128u) {
+            anyOpaque = true;
+            break;
+          }
+        }
+        if (anyOpaque) {
+          rightMost = cx;
+          break;
+        }
+      }
+
+      GlyphMetric gm{};
+      gm.layer = asciiLayer_;
+      gm.uvRect[0] = static_cast<float>(x0) / static_cast<float>(kAtlasSize);
+      gm.uvRect[1] = static_cast<float>(y0) / static_cast<float>(kAtlasSize);
+      gm.uvRect[2] = 8.0f / static_cast<float>(kAtlasSize);
+      gm.uvRect[3] = 8.0f / static_cast<float>(kAtlasSize);
+      gm.quadW = 8.0f;
+      gm.quadH = 8.0f;
+      gm.advance = (rightMost >= 0) ? static_cast<float>(rightMost + 2) : 4.0f;
+      gm.drawable = (rightMost >= 0);
+      cache_[cp] = gm;
+    }
+  }
+
+  const GlyphMetric& getGlyph(uint32_t cp) {
+    ensureAsciiLoaded();
+    auto it = cache_.find(cp);
+    if (it != cache_.end()) return it->second;
+    if (cp == 0x20u || cp == 0x09u || cp == 0xA0u) {
+      return cache_[32u];
+    }
+    return rasterizeUnicodeGlyph(cp);
+  }
+
+private:
+  const GlyphMetric& rasterizeUnicodeGlyph(uint32_t cp) {
+    if (!gdiDc_) {
+      gdiDc_ = CreateCompatibleDC(nullptr);
+      BITMAPINFO bmi{};
+      bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      bmi.bmiHeader.biWidth = 16;
+      bmi.bmiHeader.biHeight = -16; // top-down
+      bmi.bmiHeader.biPlanes = 1;
+      bmi.bmiHeader.biBitCount = 32;
+      bmi.bmiHeader.biCompression = BI_RGB;
+      gdiBmp_ = CreateDIBSection(gdiDc_, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&gdiBits_), nullptr, 0);
+      SelectObject(gdiDc_, gdiBmp_);
+      gdiFont_ = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             NONANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
+      SelectObject(gdiDc_, gdiFont_);
+      SetBkMode(gdiDc_, OPAQUE);
+      SetBkColor(gdiDc_, RGB(0, 0, 0));
+      SetTextColor(gdiDc_, RGB(255, 255, 255));
+    }
+
+    GlyphMetric gm{};
+    if (!gdiBits_ || cp > 0xFFFFu) {
+      gm.advance = 4.0f;
+      gm.drawable = false;
+      return cache_.emplace(cp, gm).first->second;
+    }
+
+    std::memset(gdiBits_, 0, 16u * 16u * 4u);
+    const wchar_t wch = static_cast<wchar_t>(cp);
+    RECT rc{0, 0, 15, 15};
+    ExtTextOutW(gdiDc_, 1, 1, ETO_OPAQUE | ETO_CLIPPED, &rc, &wch, 1, nullptr);
+    GdiFlush();
+
+    int minX = 16, maxX = -1;
+    for (int y = 0; y < 15; ++y) {
+      for (int x = 0; x < 15; ++x) {
+        const uint8_t lum = gdiBits_[(y * 16 + x) * 4 + 1];
+        if (lum >= 128u) {
+          minX = std::min(minX, x);
+          maxX = std::max(maxX, x);
+        }
+      }
+    }
+    if (maxX < minX) {
+      gm.advance = 4.0f;
+      gm.drawable = false;
+      return cache_.emplace(cp, gm).first->second;
+    }
+
+    // Pack into 8x8 grid of 16x16 cells per 128x128 dynamic layer (leaving 1px transparent guard ring)
+    if (uniSlot_ >= 64u || uniLayer_ == UINT32_MAX) {
+      uniLayer_ = atlas_.allocateBlankLayer();
+      uniSlot_ = 0u;
+    }
+    const uint32_t cellCol = uniSlot_ & 7u;
+    const uint32_t cellRow = uniSlot_ >> 3u;
+    ++uniSlot_;
+    const uint32_t dstX0 = cellCol * 16u;
+    const uint32_t dstY0 = cellRow * 16u;
+    uint8_t* dst = atlas_.layerPixels(uniLayer_);
+
+    for (uint32_t y = 0u; y < 15u; ++y) {
+      for (uint32_t x = 0u; x < 15u; ++x) {
+        const uint8_t lum = gdiBits_[(y * 16u + x) * 4u + 1u];
+        uint8_t* p = dst + (size_t(dstY0 + y) * kAtlasSize + (dstX0 + x)) * 4u;
+        if (lum >= 128u) {
+          p[0] = 255u; p[1] = 255u; p[2] = 255u; p[3] = 255u;
+        } else {
+          p[0] = 0u; p[1] = 0u; p[2] = 0u; p[3] = 0u;
+        }
+      }
+    }
+
+    gm.layer = uniLayer_;
+    gm.uvRect[0] = static_cast<float>(dstX0) / static_cast<float>(kAtlasSize);
+    gm.uvRect[1] = static_cast<float>(dstY0) / static_cast<float>(kAtlasSize);
+    gm.uvRect[2] = 15.0f / static_cast<float>(kAtlasSize);
+    gm.uvRect[3] = 15.0f / static_cast<float>(kAtlasSize);
+    gm.quadW = 8.0f;
+    gm.quadH = 8.0f;
+    gm.advance = std::clamp(static_cast<float>(maxX - minX + 2) * 0.52f + 1.0f, 4.0f, 9.0f);
+    gm.drawable = true;
+    return cache_.emplace(cp, gm).first->second;
+  }
+
+  EntityAtlasBuilder& atlas_;
+  const JarArchive& jar_;
+  bool asciiReady_ = false;
+  uint32_t asciiLayer_ = 0u;
+  uint32_t uniLayer_ = UINT32_MAX;
+  uint32_t uniSlot_ = 64u;
+  std::unordered_map<uint32_t, GlyphMetric> cache_;
+  HDC gdiDc_ = nullptr;
+  HBITMAP gdiBmp_ = nullptr;
+  HFONT gdiFont_ = nullptr;
+  uint8_t* gdiBits_ = nullptr;
+};
+
+void decodeUtf8Codepoints(std::string_view s, std::vector<uint32_t>& out) {
+  out.clear();
+  size_t i = 0;
+  while (i < s.size()) {
+    const uint8_t b0 = static_cast<uint8_t>(s[i]);
+    if (b0 < 0x80u) {
+      out.push_back(b0);
+      ++i;
+    } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+      const uint32_t cp = ((b0 & 0x1Fu) << 6u) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+      out.push_back(cp);
+      i += 2;
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+      const uint32_t cp = ((b0 & 0x0Fu) << 12u) |
+                          ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6u) |
+                          (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+      out.push_back(cp);
+      i += 3;
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+      const uint32_t cp = ((b0 & 0x07u) << 18u) |
+                          ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12u) |
+                          ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6u) |
+                          (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+      out.push_back(cp);
+      i += 4;
+    } else {
+      ++i;
+    }
+  }
+}
+
+// Vanilla Minecraft DyeColor.getTextColor() RGB table (exact 1.20/26.1 values!)
+void lookupSignDyeRgb(const std::string& colorName, uint8_t& r, uint8_t& g, uint8_t& b, bool& isBlack) {
+  isBlack = false;
+  if (colorName == "white")      { r = 255; g = 255; b = 255; return; }
+  if (colorName == "orange")     { r = 249; g = 128; b =  29; return; }
+  if (colorName == "magenta")    { r = 199; g =  78; b = 189; return; }
+  if (colorName == "light_blue") { r =  58; g = 179; b = 218; return; }
+  if (colorName == "yellow")     { r = 254; g = 216; b =  61; return; }
+  if (colorName == "lime")       { r = 128; g = 199; b =  31; return; }
+  if (colorName == "pink")       { r = 243; g = 139; b = 170; return; }
+  if (colorName == "gray")       { r =  71; g =  79; b =  82; return; }
+  if (colorName == "light_gray") { r = 157; g = 157; b = 151; return; }
+  if (colorName == "cyan")       { r =  22; g = 156; b = 156; return; }
+  if (colorName == "purple")     { r = 137; g =  50; b = 184; return; }
+  if (colorName == "blue")       { r =  60; g =  68; b = 170; return; }
+  if (colorName == "brown")      { r = 131; g =  84; b =  50; return; }
+  if (colorName == "green")      { r =  94; g = 124; b =  22; return; }
+  if (colorName == "red")        { r = 176; g =  46; b =  38; return; }
+  // Default: black
+  r = 0; g = 0; b = 0; isBlack = true;
+}
+
+std::string extractStateProp(std::string_view stateDesc, std::string_view propKey) {
+  const size_t br = stateDesc.find('[');
+  if (br == std::string_view::npos) return {};
+  std::string_view body = stateDesc.substr(br + 1);
+  if (!body.empty() && body.back() == ']') body.remove_suffix(1);
+  while (!body.empty()) {
+    const size_t comma = body.find(',');
+    std::string_view pair = (comma == std::string_view::npos) ? body : body.substr(0, comma);
+    const size_t eq = pair.find('=');
+    if (eq != std::string_view::npos && pair.substr(0, eq) == propKey) {
+      return std::string(pair.substr(eq + 1));
+    }
+    if (comma == std::string_view::npos) break;
+    body.remove_prefix(comma + 1);
+  }
+  return {};
+}
+
+uint32_t buildUnitGlyphQuadTpl(TemplateLibrary& lib) {
+  return lib.getOrBuild("unit_glyph_quad", [](MeshBuilder& mb) {
+    // [0..1] x [-1..0] at z=0, facing +Z (left-to-right +X, top-to-bottom -Y)
+    mb.addQuad({0.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f},
+               {1.0f, -1.0f, 0.0f}, {1.0f, 0.0f, 0.0f},
+               {0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f},
+               {0.0f, 0.0f, 1.0f});
+  });
+}
+
+bool isSignBlockShortName(std::string_view shortName) noexcept {
+  return shortName.ends_with("_wall_hanging_sign") ||
+         shortName.ends_with("_hanging_sign") ||
+         shortName.ends_with("_wall_sign") ||
+         shortName.ends_with("_sign");
+}
+
+// Helper: textured box in local sign coordinates (relative to block center (0.5, 0.5, 0.5))
+// using explicit per-face normalized UV rectangles [u0, v0, u1, v1].
+void addTexturedBoxUv(MeshBuilder& mb, const glm::vec3& mn, const glm::vec3& mx,
+                      const std::array<float, 4>& uvFront,  // +Z
+                      const std::array<float, 4>& uvBack,   // -Z
+                      const std::array<float, 4>& uvRight,  // +X
+                      const std::array<float, 4>& uvLeft,   // -X
+                      const std::array<float, 4>& uvTop,    // +Y
+                      const std::array<float, 4>& uvBot) {  // -Y
+  mb.addQuad({mn.x, mx.y, mx.z}, {mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z}, {mx.x, mx.y, mx.z},
+             {uvFront[0], uvFront[1]}, {uvFront[0], uvFront[3]}, {uvFront[2], uvFront[3]}, {uvFront[2], uvFront[1]}, {0, 0, 1});
+  mb.addQuad({mx.x, mx.y, mn.z}, {mx.x, mn.y, mn.z}, {mn.x, mn.y, mn.z}, {mn.x, mx.y, mn.z},
+             {uvBack[0], uvBack[1]}, {uvBack[0], uvBack[3]}, {uvBack[2], uvBack[3]}, {uvBack[2], uvBack[1]}, {0, 0, -1});
+  mb.addQuad({mx.x, mx.y, mx.z}, {mx.x, mn.y, mx.z}, {mx.x, mn.y, mn.z}, {mx.x, mx.y, mn.z},
+             {uvRight[0], uvRight[1]}, {uvRight[0], uvRight[3]}, {uvRight[2], uvRight[3]}, {uvRight[2], uvRight[1]}, {1, 0, 0});
+  mb.addQuad({mn.x, mx.y, mn.z}, {mn.x, mn.y, mn.z}, {mn.x, mn.y, mx.z}, {mn.x, mx.y, mx.z},
+             {uvLeft[0], uvLeft[1]}, {uvLeft[0], uvLeft[3]}, {uvLeft[2], uvLeft[3]}, {uvLeft[2], uvLeft[1]}, {-1, 0, 0});
+  mb.addQuad({mn.x, mx.y, mn.z}, {mn.x, mx.y, mx.z}, {mx.x, mx.y, mx.z}, {mx.x, mx.y, mn.z},
+             {uvTop[0], uvTop[1]}, {uvTop[0], uvTop[3]}, {uvTop[2], uvTop[3]}, {uvTop[2], uvTop[1]}, {0, 1, 0});
+  mb.addQuad({mn.x, mn.y, mx.z}, {mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mx.x, mn.y, mx.z},
+             {uvBot[0], uvBot[1]}, {uvBot[0], uvBot[3]}, {uvBot[2], uvBot[3]}, {uvBot[2], uvBot[1]}, {0, -1, 0});
+}
+
+// Authentic 26.2 32x32 sign texture templates (assets/minecraft/textures/block/<wood>_sign.png)
+// Unclipped vanilla dimensions: board 1.0 x 0.5 x 0.0833 (y in [9.33..17.33]/16), post 0.0833 x 0.5833 x 0.0833!
+uint32_t buildSignBoardTpl(TemplateLibrary& lib, bool isWall, bool isHanging, bool isWallHanging) {
+  const std::string key = isWallHanging ? "sign_wall_hanging_32"
+                          : (isHanging ? "sign_hanging_32"
+                          : (isWall ? "sign_wall_32" : "sign_standing_32"));
+  return lib.getOrBuild(key, [=](MeshBuilder& mb) {
+    auto uv32 = [](float u0, float v0, float u1, float v1) -> std::array<float, 4> {
+      return {u0 / 32.0f, v0 / 32.0f, u1 / 32.0f, v1 / 32.0f};
+    };
+    if (isHanging || isWallHanging) {
+      // Board: [1..15, 0..10, 7..9]/16 relative to block center (0.5, 0.5, 0.5)
+      addTexturedBoxUv(mb,
+                       {-7.0f / 16.0f, -8.0f / 16.0f, -1.0f / 16.0f},
+                       { 7.0f / 16.0f,  2.0f / 16.0f,  1.0f / 16.0f},
+                       uv32( 2, 16, 16, 26), uv32(18, 16, 32, 26),
+                       uv32(16, 16, 18, 26), uv32( 0, 16,  2, 26),
+                       uv32( 2, 14, 16, 16), uv32( 2, 26, 16, 28));
+      if (isWallHanging) {
+        // Top crossbar [0..16, 14..16, 6..10]/16
+        addTexturedBoxUv(mb,
+                         {-8.0f / 16.0f, 6.0f / 16.0f, -2.0f / 16.0f},
+                         { 8.0f / 16.0f, 8.0f / 16.0f,  2.0f / 16.0f},
+                         uv32(0, 0, 16, 2), uv32(0, 4, 16, 6),
+                         uv32(16, 4, 20, 6), uv32(16, 4, 20, 6),
+                         uv32(0, 0, 16, 4), uv32(0, 7, 16, 11));
+      }
+      // Left & right iron chain strips
+      const float chainTopY = isWallHanging ? (6.0f / 16.0f) : (8.0f / 16.0f);
+      const auto chUv = uv32(28, 8, 31, 12);
+      addTexturedBoxUv(mb, {-5.5f / 16.0f, 2.0f / 16.0f, -0.5f / 16.0f}, {-4.5f / 16.0f, chainTopY, 0.5f / 16.0f},
+                       chUv, chUv, chUv, chUv, chUv, chUv);
+      addTexturedBoxUv(mb, { 4.5f / 16.0f, 2.0f / 16.0f, -0.5f / 16.0f}, { 5.5f / 16.0f, chainTopY, 0.5f / 16.0f},
+                       chUv, chUv, chUv, chUv, chUv, chUv);
+      return;
+    }
+
+    // Regular Standing / Wall sign using 32x32 block/<wood>_sign.png
+    const auto fUv = uv32(0,  2, 24, 14);
+    const auto bUv = uv32(0, 16, 24, 28);
+    const auto sUv = uv32(24, 2, 26, 14);
+    const auto tUv = uv32(0,  0, 24,  2);
+    const auto dUv = uv32(0, 28, 24, 30);
+
+    if (isWall) {
+      // Wall sign board: [0..16, 4.33..12.33, 0.33..1.67]/16 relative to block center
+      addTexturedBoxUv(mb,
+                       {-8.0f / 16.0f, -3.67f / 16.0f, -7.67f / 16.0f},
+                       { 8.0f / 16.0f,  4.33f / 16.0f, -6.33f / 16.0f},
+                       fUv, bUv, sUv, sUv, tUv, dUv);
+    } else {
+      // Standing sign board: [0..16, 9.33..17.33, 7.33..8.67]/16 (UNCLIPPED full vanilla height!)
+      addTexturedBoxUv(mb,
+                       {-8.0f / 16.0f, 1.33f / 16.0f, -0.67f / 16.0f},
+                       { 8.0f / 16.0f, 9.33f / 16.0f,  0.67f / 16.0f},
+                       fUv, bUv, sUv, sUv, tUv, dUv);
+      // Standing sign wooden post: [7.33..8.67, 0..9.33, 7.33..8.67]/16
+      const auto pFront = uv32(28, 0, 30, 14);
+      const auto pBack  = uv32(30, 0, 32, 14);
+      const auto pSide  = uv32(28, 16, 30, 30);
+      const auto pBot   = uv32(28, 30, 30, 32);
+      addTexturedBoxUv(mb,
+                       {-0.67f / 16.0f, -8.0f / 16.0f, -0.67f / 16.0f},
+                       { 0.67f / 16.0f,  1.33f / 16.0f,  0.67f / 16.0f},
+                       pFront, pBack, pSide, pSide, pBot, pBot);
+    }
+  });
+}
+
+uint64_t packBlockPosKey(int32_t x, int32_t y, int32_t z) noexcept {
+  const uint64_t ux = static_cast<uint64_t>(x) & 0x1FFFFFULL;
+  const uint64_t uy = static_cast<uint64_t>(y) & 0x1FFFFFULL;
+  const uint64_t uz = static_cast<uint64_t>(z) & 0x1FFFFFULL;
+  return (ux << 42u) | (uy << 21u) | uz;
+}
+
 } // namespace
 
 void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, ModelBaker& baker) {
@@ -1007,8 +1400,20 @@ void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, Mo
   }
 }
 
+bool hasAnyInternedSignState(const ModelBaker& baker) {
+  const uint32_t n = baker.internedStateCount();
+  for (uint32_t sid = 1u; sid < n; ++sid) {
+    if (isSignBlockShortName(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 EntityRenderScene buildEntityRenderScene(
     const std::vector<SchematicEntity>& entities,
+    const std::vector<SchematicSign>& signs,
+    const RaymarchWorldData& rmWorld,
     ModelBaker& baker,
     const AssetPack& assets,
     double originX,
@@ -1020,7 +1425,8 @@ EntityRenderScene buildEntityRenderScene(
   scene.originY = originY;
   scene.originZ = originZ;
   scene.parsedEntityCount = static_cast<uint32_t>(entities.size());
-  if (entities.empty()) {
+  const bool anySignStates = hasAnyInternedSignState(baker);
+  if (entities.empty() && signs.empty() && !anySignStates) {
     return scene;
   }
 
@@ -1482,6 +1888,240 @@ EntityRenderScene buildEntityRenderScene(
     emitEntityInst(buildFallbackBoxTpl(lib), mobMat, fbTex);
   }
 
+  // Emit hardware-instanced sign boards + sign text glyphs (all in the exact same 1 MDI draw call!)
+  size_t renderedSignBoardCount = 0;
+  if (anySignStates || !signs.empty()) {
+    // 1. Index parsed TileEntity sign texts by world block coordinate (x, y, z)
+    std::unordered_map<uint64_t, const SchematicSign*> signTextByPos;
+    signTextByPos.reserve(signs.size() * 2u + 1u);
+    for (const auto& s : signs) {
+      signTextByPos[packBlockPosKey(s.x, s.y, s.z)] = &s;
+    }
+
+    // 2. Fast palette-filtered scan of rmWorld to locate EVERY sign block (with or without text!)
+    const uint32_t nStates = baker.internedStateCount();
+    std::vector<uint8_t> isSignSid(nStates, 0u);
+    for (uint32_t sid = 1u; sid < nStates; ++sid) {
+      if (isSignBlockShortName(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
+        isSignSid[sid] = 1u;
+      }
+    }
+
+    struct PlacedSignBlock {
+      int32_t x, y, z;
+      uint16_t sid;
+    };
+    std::vector<PlacedSignBlock> placedSigns;
+    if (anySignStates && !rmWorld.sectionGrid.empty()) {
+      const uint32_t strideZ = rmWorld.dimSecX;
+      const uint32_t strideY = rmWorld.dimSecX * rmWorld.dimSecZ;
+      for (uint32_t sy = 0; sy < rmWorld.dimSecY; ++sy) {
+        for (uint32_t sz = 0; sz < rmWorld.dimSecZ; ++sz) {
+          const size_t rowBase = size_t(sy) * strideY + size_t(sz) * strideZ;
+          for (uint32_t sx = 0; sx < rmWorld.dimSecX; ++sx) {
+            const int32_t entry = rmWorld.sectionGrid[rowBase + sx];
+            if (entry == 0) continue;
+            const int32_t baseX = (rmWorld.minSecX + static_cast<int32_t>(sx)) * 16;
+            const int32_t baseY = (rmWorld.minSecY + static_cast<int32_t>(sy)) * 16;
+            const int32_t baseZ = (rmWorld.minSecZ + static_cast<int32_t>(sz)) * 16;
+            if (entry < 0) {
+              const uint16_t sid = static_cast<uint16_t>(-(entry + 1));
+              if (sid < nStates && isSignSid[sid]) {
+                for (int ly = 0; ly < 16; ++ly)
+                  for (int lz = 0; lz < 16; ++lz)
+                    for (int lx = 0; lx < 16; ++lx)
+                      placedSigns.push_back({baseX + lx, baseY + ly, baseZ + lz, sid});
+              }
+              continue;
+            }
+            const uint32_t brickIdx = static_cast<uint32_t>(entry - 1);
+            const RaymarchBrickMeta& bm = rmWorld.brickMeta[brickIdx];
+            const uint32_t bpeLog2 = bm.packInfo & 7u;
+            const uint32_t palWords = bm.packInfo >> 3u;
+            if (bpeLog2 < 4u) {
+              bool brickHasSign = false;
+              for (uint32_t pw = 0; pw < palWords; ++pw) {
+                const uint32_t w = rmWorld.brickVoxels[bm.dataOffset + pw];
+                const uint16_t s0 = static_cast<uint16_t>(w & 0xFFFFu);
+                const uint16_t s1 = static_cast<uint16_t>(w >> 16u);
+                if ((s0 < nStates && isSignSid[s0]) || (s1 < nStates && isSignSid[s1])) {
+                  brickHasSign = true;
+                  break;
+                }
+              }
+              if (!brickHasSign) continue;
+            }
+            for (uint32_t vIdx = 0; vIdx < 4096u; ++vIdx) {
+              const uint16_t sid = rmWorld.readBrickVoxel(brickIdx, vIdx);
+              if (sid < nStates && isSignSid[sid]) {
+                const int32_t lx = static_cast<int32_t>(vIdx & 15u);
+                const int32_t lz = static_cast<int32_t>((vIdx >> 4u) & 15u);
+                const int32_t ly = static_cast<int32_t>(vIdx >> 8u);
+                placedSigns.push_back({baseX + lx, baseY + ly, baseZ + lz, sid});
+              }
+            }
+          }
+        }
+      }
+    }
+
+    SignFontAtlas fontAtlas(atlas, baker.jar());
+    const uint32_t glyphTplId = buildUnitGlyphQuadTpl(lib);
+    std::vector<uint32_t> codepoints;
+
+    auto emitFace = [&](const SignFaceText& face, const glm::mat4& faceMat, float maxLinePx, float lineHeightPx) {
+      if (!face.hasAnyText()) return;
+      uint8_t dr = 0, dg = 0, db = 0;
+      bool isBlack = false;
+      lookupSignDyeRgb(face.color, dr, dg, db, isBlack);
+
+      const uint32_t darkCol = packRgba8(
+          static_cast<uint8_t>(static_cast<float>(dr) * 0.4f),
+          static_cast<uint8_t>(static_cast<float>(dg) * 0.4f),
+          static_cast<uint8_t>(static_cast<float>(db) * 0.4f),
+          255u);
+      const uint32_t fgCol = face.glowing ? packRgba8(dr, dg, db, 255u) : darkCol;
+      const uint32_t outlineCol = isBlack ? packRgba8(240, 235, 204, 255) : darkCol;
+      const uint32_t glowFlag = face.glowing ? 1u : 0u;
+
+      constexpr float kPxToBlock = 1.0f / 96.0f;
+      const float totalTextH = 4.0f * lineHeightPx;
+
+      for (int li = 0; li < 4; ++li) {
+        if (face.lines[static_cast<size_t>(li)].empty()) continue;
+        decodeUtf8Codepoints(face.lines[static_cast<size_t>(li)], codepoints);
+        if (codepoints.empty()) continue;
+
+        float lineW = 0.0f;
+        size_t fitCount = 0;
+        for (size_t ci = 0; ci < codepoints.size(); ++ci) {
+          const float adv = fontAtlas.getGlyph(codepoints[ci]).advance;
+          if (ci > 0 && lineW + adv > maxLinePx) break;
+          lineW += adv;
+          fitCount = ci + 1;
+        }
+        if (fitCount == 0) continue;
+
+        float curX = -0.5f * lineW;
+        const float lineTopY = 0.5f * totalTextH - static_cast<float>(li) * lineHeightPx - 1.0f;
+
+        for (size_t ci = 0; ci < fitCount; ++ci) {
+          const GlyphMetric gm = fontAtlas.getGlyph(codepoints[ci]);
+          if (gm.drawable) {
+            TexSlice slice{};
+            slice.layer = gm.layer;
+            std::memcpy(slice.uvRect, gm.uvRect, sizeof(slice.uvRect));
+
+            if (face.glowing) {
+              static constexpr float kOff[8][2] = {
+                  {-1, -1}, {0, -1}, {1, -1},
+                  {-1,  0},          {1,  0},
+                  {-1,  1}, {0,  1}, {1,  1},
+              };
+              for (int oi = 0; oi < 8; ++oi) {
+                const float gx = (curX + kOff[oi][0]) * kPxToBlock;
+                const float gy = (lineTopY + kOff[oi][1]) * kPxToBlock;
+                const glm::mat4 m = faceMat *
+                                    glm::translate(glm::mat4(1.0f), glm::vec3(gx, gy, -0.0012f)) *
+                                    glm::scale(glm::mat4(1.0f), glm::vec3(gm.quadW * kPxToBlock, gm.quadH * kPxToBlock, 1.0f));
+                emitEntityInst(glyphTplId, m, slice, outlineCol, 1u | 2u);
+              }
+            }
+
+            const float gx = curX * kPxToBlock;
+            const float gy = lineTopY * kPxToBlock;
+            const glm::mat4 m = faceMat *
+                                glm::translate(glm::mat4(1.0f), glm::vec3(gx, gy, 0.0f)) *
+                                glm::scale(glm::mat4(1.0f), glm::vec3(gm.quadW * kPxToBlock, gm.quadH * kPxToBlock, 1.0f));
+            emitEntityInst(glyphTplId, m, slice, fgCol, glowFlag | 2u);
+          }
+          curX += gm.advance;
+        }
+      }
+    };
+
+    for (const auto& ps : placedSigns) {
+      const std::string_view blkName = baker.blockNameOf(ps.sid);
+      const std::string_view stateDesc = baker.stateDescriptionOf(ps.sid);
+      const std::string shortBlk = stripNamespace(blkName);
+
+      const bool isWallHanging = shortBlk.ends_with("_wall_hanging_sign");
+      const bool isHanging = !isWallHanging && shortBlk.ends_with("_hanging_sign");
+      const bool isWall = !isWallHanging && shortBlk.ends_with("_wall_sign");
+
+      std::string wood = "oak";
+      if (isWallHanging) wood = shortBlk.substr(0, shortBlk.size() - 18);
+      else if (isHanging) wood = shortBlk.substr(0, shortBlk.size() - 13);
+      else if (isWall) wood = shortBlk.substr(0, shortBlk.size() - 10);
+      else if (shortBlk.ends_with("_sign")) wood = shortBlk.substr(0, shortBlk.size() - 5);
+
+      float rotYDeg = 0.0f;
+      if (isWall || isWallHanging) {
+        const std::string facing = extractStateProp(stateDesc, "facing");
+        if (facing == "west") rotYDeg = 90.0f;
+        else if (facing == "north") rotYDeg = 180.0f;
+        else if (facing == "east") rotYDeg = 270.0f;
+        else rotYDeg = 0.0f;
+      } else {
+        const std::string rotStr = extractStateProp(stateDesc, "rotation");
+        const int rotIdx = rotStr.empty() ? 0 : (std::atoi(rotStr.c_str()) & 15);
+        // Smooth exact 22.5-degree vanilla standing/hanging sign rotation!
+        rotYDeg = static_cast<float>(rotIdx) * 22.5f;
+      }
+
+      const glm::vec3 blockCenterRel(
+          static_cast<float>(static_cast<double>(ps.x) + 0.5 - originX),
+          static_cast<float>(static_cast<double>(ps.y) + 0.5 - originY),
+          static_cast<float>(static_cast<double>(ps.z) + 0.5 - originZ));
+      const glm::mat4 boardRot = glm::rotate(glm::mat4(1.0f), -rotYDeg * kDegToRad, glm::vec3(0, 1, 0));
+      const glm::mat4 baseSignMat = glm::translate(glm::mat4(1.0f), blockCenterRel) * boardRot;
+
+      // 3. Emit instanced sign board mesh with authentic 32x32 wood sign texture!
+      const std::string signTexPath = (isHanging || isWallHanging)
+                                          ? ("assets/minecraft/textures/block/" + wood + "_hanging_sign.png")
+                                          : ("assets/minecraft/textures/block/" + wood + "_sign.png");
+      const TexSlice signTex = atlas.loadFirstAvailable(
+          {signTexPath, "assets/minecraft/textures/block/oak_sign.png"}, 175, 138, 85);
+      const uint32_t boardTplId = buildSignBoardTpl(lib, isWall, isHanging, isWallHanging);
+      emitEntityInst(boardTplId, baseSignMat, signTex);
+      ++renderedSignBoardCount;
+
+      // 4. Emit front & back sign text if a TileEntity exists at this position!
+      auto it = signTextByPos.find(packBlockPosKey(ps.x, ps.y, ps.z));
+      if (it == signTextByPos.end()) continue;
+      const SchematicSign& sign = *it->second;
+
+      // Unclipped full vanilla sign board centers!
+      float boardYCenter = 13.33f / 16.0f;
+      float frontZ = 8.67f / 16.0f;
+      float backZ = 7.33f / 16.0f;
+      float maxLinePx = 90.0f;
+      float lineHeightPx = 10.0f;
+      if (isWall) {
+        boardYCenter = 8.33f / 16.0f;
+        frontZ = 1.67f / 16.0f;
+        backZ = 0.33f / 16.0f;
+      } else if (isHanging || isWallHanging) {
+        boardYCenter = 5.0f / 16.0f;
+        frontZ = 9.0f / 16.0f;
+        backZ = 7.0f / 16.0f;
+        maxLinePx = 60.0f;
+        lineHeightPx = 9.0f;
+      }
+
+      constexpr float kZBias = 0.005f;
+      const glm::mat4 frontMat = baseSignMat * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, boardYCenter - 0.5f, (frontZ - 0.5f) + kZBias));
+      emitFace(sign.front, frontMat, maxLinePx, lineHeightPx);
+
+      if (!isWall && sign.back.hasAnyText()) {
+        const glm::mat4 backMat = baseSignMat *
+                                  glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, boardYCenter - 0.5f, (backZ - 0.5f) - kZBias)) *
+                                  glm::rotate(glm::mat4(1.0f), 180.0f * kDegToRad, glm::vec3(0, 1, 0));
+        emitFace(sign.back, backMat, maxLinePx, lineHeightPx);
+      }
+    }
+  }
+
   // Sort ALL instances by templateId to coalesce into minimal hardware-instanced draw calls!
   std::sort(pending.begin(), pending.end(), [](const PendingInstance& a, const PendingInstance& b) {
     if (a.templateId != b.templateId) return a.templateId < b.templateId;
@@ -1506,8 +2146,9 @@ EntityRenderScene buildEntityRenderScene(
   scene.texAtlas = atlas.finalize();
   scene.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-  std::printf("[EntityMesher] Parsed %u entities -> %zu GPU instances, 1 MDI draw call (%zu indirect batches, %zu templates, %u atlas layers, %zu verts, %zu indices, %.2f ms)\n",
+  std::printf("[EntityMesher] Parsed %u entities + %zu signs -> %zu GPU instances, 1 MDI draw call (%zu indirect batches, %zu templates, %u atlas layers, %zu verts, %zu indices, %.2f ms)\n",
               scene.parsedEntityCount,
+              renderedSignBoardCount,
               scene.instances.size(),
               scene.batches.size(),
               scene.templates.size(),

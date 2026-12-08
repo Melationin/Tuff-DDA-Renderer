@@ -27,6 +27,7 @@ struct StreamingLitematicMeta {
   double mergeMs = 0.0;
   double peakRamMB = 0.0;
   std::vector<SchematicEntity> entities;
+  std::vector<SchematicSign> signs;
 };
 
 // Streams a .litematic file directly from disk/gzip into paletted RaymarchWorldData

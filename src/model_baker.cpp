@@ -1259,41 +1259,9 @@ bool ModelBaker::tryBakeBlockEntityFallback(
 
   if (shortName.ends_with("_wall_hanging_sign") || shortName.ends_with("_hanging_sign") ||
       shortName.ends_with("_wall_sign") || shortName.ends_with("_sign")) {
-    std::string plankTexName = "block/oak_planks";
-    if (shortName.ends_with("_wall_hanging_sign")) plankTexName = "block/" + extractWood(shortName, "_wall_hanging_sign");
-    else if (shortName.ends_with("_hanging_sign")) plankTexName = "block/" + extractWood(shortName, "_hanging_sign");
-    else if (shortName.ends_with("_wall_sign")) plankTexName = "block/" + extractWood(shortName, "_wall_sign");
-    else if (shortName.ends_with("_sign")) plankTexName = "block/" + extractWood(shortName, "_sign");
-
-    const uint16_t woodTex = getOrRegisterTexture(plankTexName);
-    const uint16_t chainTex = getOrRegisterTexture("block/iron_block");
-    std::array<uint16_t, 6> wTex{woodTex, woodTex, woodTex, woodTex, woodTex, woodTex};
-    std::array<uint16_t, 6> cTex{chainTex, chainTex, chainTex, chainTex, chainTex, chainTex};
-    auto boxUv = [](float w, float h) -> std::array<std::array<float, 4>, 6> {
-      return {{{0, 0, w, h}, {0, 0, w, h}, {0, 0, w, w}, {0, 0, w, w}, {0, 0, w, h}, {0, 0, w, h}}};
-    };
-
-    if (shortName.ends_with("_wall_sign")) {
-      const int rotY = facingToRotY(getProp("facing", "south"));
-      emitRotatedBox(0.0f, 4.33f, 0.33f, 16.0f, 12.33f, 1.67f, rotY, wTex, boxUv(16, 8), 0x3Fu);
-    } else if (shortName.ends_with("_wall_hanging_sign")) {
-      const int rotY = facingToRotY(getProp("facing", "south"));
-      emitRotatedBox(1.0f, 0.0f, 7.0f, 15.0f, 10.0f, 9.0f, rotY, wTex, boxUv(14, 10), 0x3Fu);
-      emitRotatedBox(0.0f, 14.0f, 6.0f, 16.0f, 16.0f, 10.0f, rotY, wTex, boxUv(16, 2), 0x3Fu);
-      emitRotatedBox(2.5f, 10.0f, 7.5f, 3.5f, 14.0f, 8.5f, rotY, cTex, boxUv(1, 4), 0x3Fu);
-      emitRotatedBox(12.5f, 10.0f, 7.5f, 13.5f, 14.0f, 8.5f, rotY, cTex, boxUv(1, 4), 0x3Fu);
-    } else if (shortName.ends_with("_hanging_sign")) {
-      const int rotIdx = std::atoi(std::string(getProp("rotation", "0")).c_str()) & 15;
-      const int rotY = ((rotIdx * 90 + 2) / 4) % 360;
-      emitRotatedBox(1.0f, 0.0f, 7.0f, 15.0f, 10.0f, 9.0f, rotY, wTex, boxUv(14, 10), 0x3Fu);
-      emitRotatedBox(2.5f, 10.0f, 7.5f, 3.5f, 16.0f, 8.5f, rotY, cTex, boxUv(1, 6), 0x3Fu);
-      emitRotatedBox(12.5f, 10.0f, 7.5f, 13.5f, 16.0f, 8.5f, rotY, cTex, boxUv(1, 6), 0x3Fu);
-    } else {
-      const int rotIdx = std::atoi(std::string(getProp("rotation", "0")).c_str()) & 15;
-      const int rotY = ((rotIdx * 90 + 2) / 4) % 360;
-      emitRotatedBox(7.33f, 0.0f, 7.33f, 8.67f, 9.33f, 8.67f, rotY, wTex, boxUv(2, 9), 0x3Fu);
-      emitRotatedBox(0.0f, 9.33f, 7.33f, 16.0f, 17.33f, 8.67f, rotY, wTex, boxUv(16, 8), 0x3Fu);
-    }
+    // Sign boards, posts, chains, and front/back text are rendered by the hardware-instanced
+    // MDI entity mesher (unclipped [0..1.083] height + authentic 32x32 sign textures + 1 MDI draw call).
+    // Return true with empty outQuads so DDA skips the voxel while preserving stateId in rmWorld.
     return true;
   }
 

@@ -592,12 +592,13 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
       preInternEntityBlockStates(sMeta.entities, *baker);
     }
     assets = baker->finalizeAssetPack();
-    if (!sMeta.entities.empty()) {
+    if (!sMeta.entities.empty() || !sMeta.signs.empty() || hasAnyInternedSignState(*baker)) {
       const double originX = 0.5 * (static_cast<double>(bMinX) + static_cast<double>(bMaxX) + 1.0);
       const double originY = 0.5 * (static_cast<double>(bMinY) + static_cast<double>(bMaxY) + 1.0);
       const double originZ = 0.5 * (static_cast<double>(bMinZ) + static_cast<double>(bMaxZ) + 1.0);
-      entityScene = buildEntityRenderScene(sMeta.entities, *baker, assets, originX, originY, originZ);
+      entityScene = buildEntityRenderScene(sMeta.entities, sMeta.signs, rmData, *baker, assets, originX, originY, originZ);
       std::vector<SchematicEntity>().swap(sMeta.entities);
+      std::vector<SchematicSign>().swap(sMeta.signs);
     }
     baker.reset();
   } else {
