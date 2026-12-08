@@ -1311,19 +1311,20 @@ uint pcgHash(uint v) {
     return (word >> 22u) ^ word;
 }
 
-// Deterministic 2D Sobol (0,2)-net (6-bit, zero-bias scramble 0x06/0x19) + Importance-Sampled Tent filter (R=0.75px).
-// Every prefix (4, 16, 64) has N distinct X and N distinct Y projections, equal weight w=1.0 (100% sample efficiency,
-// ~2.7x higher effective spp than uniform-weighted Blackman-Harris, ZERO random grain, ZERO axis-aligned Moire!).
+// Deterministic 2D Sobol (0,2)-net (8-bit, zero-bias scramble 0x1B/0x64) + Importance-Sampled Tent filter (R=0.75px).
+// Every prefix (4, 16, 64, 256) is an exact (0,m,2)-net with equal weight w=1.0 (100% sample efficiency,
+// max centroid bias <= 0.02px, 0.000px at 256 spp, ZERO random grain, ZERO axis-aligned Moire!).
 void progressiveSample(uint baseSeed, uint idx, out vec2 outOff, out float outW) {
-    uint bx = ((idx & 1u) << 5u) | ((idx & 2u) << 3u) | ((idx & 4u) << 1u) |
-              ((idx & 8u) >> 1u) | ((idx & 16u) >> 3u) | ((idx & 32u) >> 5u);
-    uint by = ((idx & 1u) * 32u)
-            ^ (((idx >> 1u) & 1u) * 48u)
-            ^ (((idx >> 2u) & 1u) * 40u)
-            ^ (((idx >> 3u) & 1u) * 60u)
-            ^ (((idx >> 4u) & 1u) * 34u)
-            ^ (((idx >> 5u) & 1u) * 51u);
-    vec2 u = (vec2(float(bx ^ 6u), float(by ^ 25u)) + vec2(0.5)) * (1.0 / 64.0);
+    uint bx = bitfieldReverse(idx) >> 24u;
+    uint by = ((idx &   1u) * 128u)
+            ^ (((idx >> 1u) & 1u) * 192u)
+            ^ (((idx >> 2u) & 1u) * 160u)
+            ^ (((idx >> 3u) & 1u) * 240u)
+            ^ (((idx >> 4u) & 1u) * 136u)
+            ^ (((idx >> 5u) & 1u) * 204u)
+            ^ (((idx >> 6u) & 1u) * 170u)
+            ^ (((idx >> 7u) & 1u) * 255u);
+    vec2 u = (vec2(float(bx ^ 27u), float(by ^ 100u)) + vec2(0.5)) * (1.0 / 256.0);
     outOff = vec2(tentWarp1D(u.x, 0.75), tentWarp1D(u.y, 0.75));
     outW = 1.0;
 }
@@ -1332,6 +1333,8 @@ void main() {
     vec2 invRes = vec2(1.0 / float(pc.width), 1.0 / float(pc.height));
     bool isAdaptP1 = (pc.flags & 32u) != 0u;
     bool isAdaptP2 = (pc.flags & 64u) != 0u;
+    bool isUltraAdapt = (pc.ssaa >= 16u);
+    float adaptBaseSpp = isUltraAdapt ? 16.0 : 4.0;
 
     uint px = 0u;
     uint localPy = 0u;
@@ -1366,11 +1369,11 @@ void main() {
         vec4 oldDt = outDepthTrans[outIdx];
         bestOpaqueZ = oldDt.x;
         bestTransZ = oldDt.y;
-        transOverlaySum = unpackUnorm4x8(floatBitsToUint(oldDt.z)) * 4.0;
-        totalSamples = 4.0;
+        transOverlaySum = unpackUnorm4x8(floatBitsToUint(oldDt.z)) * adaptBaseSpp;
+        totalSamples = adaptBaseSpp;
 
-        sStart = 4u;
-        sEnd = (pc.ssaa >= 8u) ? 64u : 16u;
+        sStart = isUltraAdapt ? 16u : 4u;
+        sEnd = isUltraAdapt ? 256u : ((pc.ssaa >= 8u) ? 64u : 16u);
         useProgressive = true;
     } else {
         px = gl_GlobalInvocationID.x;
@@ -1383,7 +1386,7 @@ void main() {
 
         if (isAdaptP1) {
             sStart = 0u;
-            sEnd = 4u;
+            sEnd = isUltraAdapt ? 16u : 4u;
             useProgressive = true;
         } else if (pc.ssaa <= 1u) {
             sStart = 0u;
@@ -1424,6 +1427,8 @@ void main() {
     vec3 wMean = vec3(0.0);
     vec3 wM2 = vec3(0.0);
 
+    uint p2CheckEnd = isUltraAdapt ? 64u : 16u;
+
     // Single unified traceSampleGeo call site -> eliminates 7x inlining register spill & boosts SM occupancy!
     for (uint s = sStart; s < sEnd; ++s) {
         vec2 subOff = vec2(0.0);
@@ -1431,7 +1436,7 @@ void main() {
         float dScale = 1.0;
         if (useProgressive) {
             progressiveSample(baseSeed, s, subOff, w);
-            dScale = (isAdaptP1 && s < 4u) ? 0.5 : 0.25;
+            dScale = (isAdaptP1 && !isUltraAdapt) ? 0.5 : 0.25;
         } else if (pc.ssaa == 2u) {
             subOff = kRgss4[s] - vec2(0.5);
             dScale = 0.5;
@@ -1462,6 +1467,12 @@ void main() {
         if (isAdaptP1) {
             srgbMin = min(srgbMin, cSrgb);
             srgbMax = max(srgbMax, cSrgb);
+            if (isUltraAdapt) {
+                float fn = float(s + 1u);
+                vec3 delta = cSrgb - wMean;
+                wMean += delta / fn;
+                wM2 += delta * (cSrgb - wMean);
+            }
             if (geoDir == 255u) {
                 hitMask |= 1u;
             } else {
@@ -1474,15 +1485,17 @@ void main() {
                     dirChanged = true;
                 }
             }
-        } else if (isAdaptP2 && s < 16u) {
-            float fn = float(s - 3u);
+        } else if (isAdaptP2 && s < p2CheckEnd) {
+            float fn = float(s - sStart + 1u);
             vec3 delta = cSrgb - wMean;
             wMean += delta / fn;
             wM2 += delta * (cSrgb - wMean);
-            if (s == 15u) {
-                vec3 se16 = sqrt(max(wM2 / (11.0 * 16.0), vec3(0.0)));
-                float maxSe = max(se16.r, max(se16.g, se16.b));
-                if (pc.ssaa < 8u || maxSe <= 0.0085) {
+            if (s == p2CheckEnd - 1u) {
+                float nTracked = float(p2CheckEnd - sStart);
+                vec3 seTier = sqrt(max(wM2 / ((nTracked - 1.0) * float(p2CheckEnd)), vec3(0.0)));
+                float maxSe = max(seTier.r, max(seTier.g, seTier.b));
+                float seThresh = isUltraAdapt ? 0.0040 : 0.0085;
+                if ((!isUltraAdapt && pc.ssaa < 8u) || maxSe <= seThresh) {
                     break;
                 }
                 atomicAdd(adaptHeader[1], 1u);
@@ -1499,9 +1512,15 @@ void main() {
         bool geoJump = ((hitMask & 3u) == 3u) || dirChanged ||
                        ((hitMask & 2u) != 0u && (tMax - tMin) > max(0.35, 0.03 * tMin));
         adaptAccum[outIdx] = vec4(rgbSum, weightSum);
-        vec4 avgTrans = clamp(transOverlaySum * 0.25, 0.0, 1.0);
-        outDepthTrans[outIdx] = vec4(bestOpaqueZ, bestTransZ, uintBitsToFloat(packUnorm4x8(avgTrans)),
-                                     colorSpread + (geoJump ? 10.0 : 0.0));
+        vec4 avgTrans = clamp(transOverlaySum / adaptBaseSpp, 0.0, 1.0);
+        float adaptMetric = colorSpread + (geoJump ? 10.0 : 0.0);
+        if (isUltraAdapt) {
+            vec3 se16 = sqrt(max(wM2 / (15.0 * 16.0), vec3(0.0)));
+            float maxSe16 = max(se16.r, max(se16.g, se16.b));
+            // Escalate 16 -> 64 when SE16 > 0.0050 (~1.3/255), or geoJump with SE16 > 0.0030
+            adaptMetric = maxSe16 * 7.0 + ((geoJump && maxSe16 > 0.0030) ? 10.0 : 0.0);
+        }
+        outDepthTrans[outIdx] = vec4(bestOpaqueZ, bestTransZ, uintBitsToFloat(packUnorm4x8(avgTrans)), adaptMetric);
     } else if ((pc.flags & 16u) != 0u) {
         vec4 avgTrans = clamp(transOverlaySum / max(totalSamples, 1.0), 0.0, 1.0);
         outDepthTrans[outIdx] = vec4(bestOpaqueZ, bestTransZ, uintBitsToFloat(packUnorm4x8(avgTrans)), 0.0);

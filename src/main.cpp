@@ -41,8 +41,13 @@ void printUsage() {
             << "  --jar <client.jar>            Minecraft client JAR (textures & models; auto-detected if omitted)\n"
             << "  --backend <gpu|cpu>           Render engine: gpu (default, Vulkan Compute) or cpu (0 MB VRAM)\n"
             << "  --size <WxH>                  Output resolution (e.g. 3840x2160, 15360x8640; default: 3840x2160)\n"
-            << "  --ssaa <1|2|4|8|16>           Super-sampling per axis (default: 2 = 2x2 RGSS, 8 = 64 spp, 16 = 256 spp)\n"
-            << "  --adaptive                    GPU 2-pass adaptive SSAA (4 -> 16 -> 64 spp, Sobol+Tent)\n"
+            << "  -q, --quality <fast|balanced|ultra>\n"
+            << "                                Quality preset (default: balanced):\n"
+            << "                                  fast     = 4 spp (2x2 RGSS)\n"
+            << "                                  balanced = Adaptive 4 -> 16 -> 64 spp (Sobol+Tent)\n"
+            << "                                  ultra    = Adaptive 16 -> 64 -> 256 spp (Sobol+Tent)\n"
+            << "  --ssaa <1|2|4|8|16>           Manual fixed SSAA override (disables adaptive unless --adaptive is also set)\n"
+            << "  --adaptive                    GPU 2-pass adaptive SSAA (4->16->64, or 16->64->256 with --ssaa 16)\n"
             << "  --smaa                        Lightweight 3-pass Depth+Color SMAA post-process (~1-2 ms, ideal for --ssaa 1)\n"
             << "  --fov <deg>                   Vertical FOV in degrees 1..140 (default: 28.0)\n"
             << "  --pitch <deg>                 Camera pitch in degrees -85..85 (default: -27.5)\n"
@@ -109,6 +114,8 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
   auto freeArgs = [&]() { LocalFree(wargv); };
 
   bool ssaaExplicit = false;
+  bool adaptiveExplicit = false;
+  bool qualityExplicit = false;
   for (int i = 1; i < wargc; ++i) {
     const std::wstring warg(wargv[i]);
     const std::string arg = utf8FromWide(warg);
@@ -163,6 +170,26 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
       opts.height = static_cast<uint32_t>(std::clamp(std::stoi(utf8FromWide(v)), 64, 65536));
+    } else if (arg == "-q" || arg == "--quality") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      std::string s = utf8FromWide(v);
+      for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (s == "fast" || s == "low" || s == "1" || s == "4") {
+        opts.adaptiveAa = false;
+        opts.ssaa = 2u;
+      } else if (s == "balanced" || s == "medium" || s == "med" || s == "high" || s == "2" || s == "64") {
+        opts.adaptiveAa = true;
+        opts.ssaa = 8u;
+      } else if (s == "ultra" || s == "max" || s == "extreme" || s == "3" || s == "256") {
+        opts.adaptiveAa = true;
+        opts.ssaa = 16u;
+      } else {
+        err = "Invalid --quality (expected fast|balanced|ultra): " + s;
+        freeArgs();
+        return false;
+      }
+      qualityExplicit = true;
     } else if (arg == "--ssaa") {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
@@ -173,10 +200,14 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
         return false;
       }
       opts.ssaa = static_cast<uint32_t>(s);
+      if (!adaptiveExplicit) {
+        opts.adaptiveAa = false;
+      }
       ssaaExplicit = true;
     } else if (arg == "--adaptive" || arg == "--adaptive-ssaa") {
       opts.adaptiveAa = true;
-      if (!ssaaExplicit) {
+      adaptiveExplicit = true;
+      if (!ssaaExplicit && opts.ssaa < 4u) {
         opts.ssaa = 8u;
       }
     } else if (arg == "--smaa") {
@@ -328,6 +359,10 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
     showHelp = true;
     return true;
   }
+  if (opts.backend == dda::Backend::Cpu && !ssaaExplicit && !qualityExplicit) {
+    opts.adaptiveAa = false;
+    opts.ssaa = 2u;
+  }
   if (opts.outputPath.empty() && opts.fourCornersPrefix.empty()) {
     opts.outputPath = opts.schematicPath;
     opts.outputPath.replace_extension(L".png");
@@ -373,7 +408,8 @@ int main() {
             << "Output      : " << res.width << "x" << res.height
             << (opts.pathTrace ? (" (" + std::to_string(opts.ptSpp) + " spp, ")
                                : (opts.adaptiveAa
-                                      ? (" (Adaptive 4->" + std::to_string(opts.ssaa * opts.ssaa) + " spp" + (opts.smaa ? "+SMAA, " : ", "))
+                                      ? (std::string(" (Adaptive ") + ((opts.ssaa >= 16u) ? "16->" : "4->") +
+                                         std::to_string(opts.ssaa * opts.ssaa) + " spp" + (opts.smaa ? "+SMAA, " : ", "))
                                       : (" (" + std::to_string(opts.ssaa) + "x" + std::to_string(opts.ssaa) + " SSAA" + (opts.smaa ? "+SMAA, " : ", "))))
             << res.viewCount << " views)\n"
             << "Projection  : "

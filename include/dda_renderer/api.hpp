@@ -38,8 +38,8 @@ struct RenderOptions {
   Backend backend = Backend::Gpu;
   uint32_t width = 3840;
   uint32_t height = 2160;
-  uint32_t ssaa = 2;                        // 1, 2 (2x2 RGSS), 4 (4x4), or 8 (8x8 = 64 spp)
-  bool adaptiveAa = false;                  // GPU 2-pass adaptive SSAA (4 -> 16 -> 64 spp)
+  uint32_t ssaa = 8;                        // 1, 2 (4 spp), 4 (16 spp), 8 (64 spp), or 16 (256 spp)
+  bool adaptiveAa = true;                   // GPU 2-pass adaptive SSAA (4->16->64 for ssaa=8, 16->64->256 for ssaa=16)
   bool smaa = false;                        // Lightweight 3-pass Depth+Color SMAA post-process (~1-2 ms)
   float fovDeg = 28.0f;                     // Vertical FOV in degrees (1..140)
   float pitchDeg = -27.5f;                  // Camera pitch in degrees (-85..85)

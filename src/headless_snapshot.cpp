@@ -2965,9 +2965,15 @@ bool runHeadlessRaymarchSnapshots(
     maxBandRows = std::clamp(capByVram, 64u, 1080u);
   }
   if (enableAdaptiveAa) {
-    // Keep adaptive band <= ~1.4M pixels (~30 MB VRAM & < 400 ms per submit for TDR safety at 4K..32K)
-    const uint32_t capByPx = static_cast<uint32_t>(std::max<VkDeviceSize>(32ull, 1'400'000ull / std::max<VkDeviceSize>(1ull, cfg.width)));
-    maxBandRows = std::min(maxBandRows, std::clamp(capByPx, 32u, 360u));
+    if (cfg.ssaa >= 16u) {
+      // Ultra adaptive (16 -> 64 -> 256 spp): keep band <= ~460k px (<= 120 rows at 4K) for Windows 2s TDR safety
+      const uint32_t capByPx = static_cast<uint32_t>(std::max<VkDeviceSize>(32ull, 460'000ull / std::max<VkDeviceSize>(1ull, cfg.width)));
+      maxBandRows = std::min(maxBandRows, std::clamp(capByPx, 32u, 120u));
+    } else {
+      // Keep adaptive band <= ~1.4M pixels (~30 MB VRAM & < 400 ms per submit for TDR safety at 4K..32K)
+      const uint32_t capByPx = static_cast<uint32_t>(std::max<VkDeviceSize>(32ull, 1'400'000ull / std::max<VkDeviceSize>(1ull, cfg.width)));
+      maxBandRows = std::min(maxBandRows, std::clamp(capByPx, 32u, 360u));
+    }
   } else if (!cfg.pathTrace && cfg.ssaa >= 16u) {
     // Prevent Windows 2s TDR timeout on ultra-heavy 256-spp (16x16) reference dispatches at 4K+
     maxBandRows = std::min(maxBandRows, 48u);
@@ -3876,16 +3882,20 @@ bool runHeadlessRaymarchSnapshots(
       const uint64_t tier0Px = (static_cast<uint64_t>(cfg.width) * cfg.height > adaptTotalEdgePx)
                                    ? (static_cast<uint64_t>(cfg.width) * cfg.height - adaptTotalEdgePx)
                                    : 0ull;
-      const double avgSpp = (static_cast<double>(tier0Px) * 4.0 +
-                             static_cast<double>(tier1Px) * 16.0 +
-                             static_cast<double>(tier2Px) * 64.0) / totalPx;
-      std::printf("[AdaptiveSSAA] 4 spp: %.1f%%, 16 spp: %.1f%%, 64 spp: %.1f%% (avg %.1f spp)\n",
-                  100.0 * static_cast<double>(tier0Px) / totalPx,
-                  100.0 * static_cast<double>(tier1Px) / totalPx,
-                  100.0 * static_cast<double>(tier2Px) / totalPx,
+      const bool ultraAdapt = (clampedSsaa >= 16u);
+      const uint32_t t0Spp = ultraAdapt ? 16u : 4u;
+      const uint32_t t1Spp = ultraAdapt ? 64u : 16u;
+      const uint32_t t2Spp = ultraAdapt ? 256u : 64u;
+      const double avgSpp = (static_cast<double>(tier0Px) * static_cast<double>(t0Spp) +
+                             static_cast<double>(tier1Px) * static_cast<double>(t1Spp) +
+                             static_cast<double>(tier2Px) * static_cast<double>(t2Spp)) / totalPx;
+      std::printf("[AdaptiveSSAA] %u spp: %.1f%%, %u spp: %.1f%%, %u spp: %.1f%% (avg %.1f spp)\n",
+                  t0Spp, 100.0 * static_cast<double>(tier0Px) / totalPx,
+                  t1Spp, 100.0 * static_cast<double>(tier1Px) / totalPx,
+                  t2Spp, 100.0 * static_cast<double>(tier2Px) / totalPx,
                   avgSpp);
-      std::printf("[HeadlessSnapshot] [%s] %ux%u (Adaptive 4->%u spp): GPU %.2f ms, PNG save %.2f ms -> %s\n",
-                  tag.c_str(), cfg.width, cfg.height, clampedSsaa * clampedSsaa,
+      std::printf("[HeadlessSnapshot] [%s] %ux%u (Adaptive %u->%u spp): GPU %.2f ms, PNG save %.2f ms -> %s\n",
+                  tag.c_str(), cfg.width, cfg.height, t0Spp, clampedSsaa * clampedSsaa,
                   gpuMs, saveMs, view.outputPath.string().c_str());
     } else {
       std::printf("[HeadlessSnapshot] [%s] %ux%u (%ux%u SSAA): GPU %.2f ms, PNG save %.2f ms -> %s\n",
