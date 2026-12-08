@@ -2354,26 +2354,71 @@ EntityRenderScene buildEntityRenderScene(
             const RaymarchBrickMeta& bm = rmWorld.brickMeta[brickIdx];
             const uint32_t bpeLog2 = bm.packInfo & 7u;
             const uint32_t palWords = bm.packInfo >> 3u;
-            if (bpeLog2 < 4u) {
-              bool brickHasSign = false;
-              for (uint32_t pw = 0; pw < palWords; ++pw) {
-                const uint32_t w = rmWorld.brickVoxels[bm.dataOffset + pw];
+            const uint32_t* brickData = rmWorld.brickVoxels.data() + bm.dataOffset;
+            if (bpeLog2 == 4u) {
+              for (uint32_t wi = 0; wi < 2048u; ++wi) {
+                const uint32_t w = brickData[wi];
+                if (w == 0u) continue;
                 const uint16_t s0 = static_cast<uint16_t>(w & 0xFFFFu);
+                if (s0 < nStates && isSignSid[s0]) {
+                  const uint32_t vIdx = wi * 2u;
+                  placedSigns.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
+                                         baseY + static_cast<int32_t>(vIdx >> 8u),
+                                         baseZ + static_cast<int32_t>((vIdx >> 4u) & 15u), s0});
+                }
                 const uint16_t s1 = static_cast<uint16_t>(w >> 16u);
-                if ((s0 < nStates && isSignSid[s0]) || (s1 < nStates && isSignSid[s1])) {
-                  brickHasSign = true;
-                  break;
+                if (s1 < nStates && isSignSid[s1]) {
+                  const uint32_t vIdx = wi * 2u + 1u;
+                  placedSigns.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
+                                         baseY + static_cast<int32_t>(vIdx >> 8u),
+                                         baseZ + static_cast<int32_t>((vIdx >> 4u) & 15u), s1});
                 }
               }
-              if (!brickHasSign) continue;
+              continue;
             }
-            for (uint32_t vIdx = 0; vIdx < 4096u; ++vIdx) {
-              const uint16_t sid = rmWorld.readBrickVoxel(brickIdx, vIdx);
-              if (sid < nStates && isSignSid[sid]) {
-                const int32_t lx = static_cast<int32_t>(vIdx & 15u);
-                const int32_t lz = static_cast<int32_t>((vIdx >> 4u) & 15u);
-                const int32_t ly = static_cast<int32_t>(vIdx >> 8u);
-                placedSigns.push_back({baseX + lx, baseY + ly, baseZ + lz, sid});
+
+            uint8_t localIsSign[256]{};
+            uint16_t localSid[256]{};
+            bool brickHasSign = false;
+            const uint32_t palCap = std::min<uint32_t>(palWords, 128u);
+            for (uint32_t pw = 0; pw < palCap; ++pw) {
+              const uint32_t w = brickData[pw];
+              const uint16_t s0 = static_cast<uint16_t>(w & 0xFFFFu);
+              const uint16_t s1 = static_cast<uint16_t>(w >> 16u);
+              localSid[pw * 2u] = s0;
+              localSid[pw * 2u + 1u] = s1;
+              if (s0 < nStates && isSignSid[s0]) {
+                localIsSign[pw * 2u] = 1u;
+                brickHasSign = true;
+              }
+              if (s1 < nStates && isSignSid[s1]) {
+                localIsSign[pw * 2u + 1u] = 1u;
+                brickHasSign = true;
+              }
+            }
+            if (!brickHasSign) continue;
+
+            const uint32_t* idxSrc = brickData + palWords;
+            const uint32_t perWordLog2 = 5u - bpeLog2;
+            const uint32_t perWord = 1u << perWordLog2;
+            const uint32_t bitStep = 1u << bpeLog2;
+            const uint32_t bitMask = (1u << bitStep) - 1u;
+            const uint32_t idxWords = 4096u >> perWordLog2;
+            const bool zeroIsSign = (localIsSign[0] != 0u);
+            for (uint32_t wi = 0; wi < idxWords; ++wi) {
+              uint32_t w = idxSrc[wi];
+              if (w == 0u && !zeroIsSign) continue;
+              const uint32_t baseV = wi << perWordLog2;
+              for (uint32_t k = 0; k < perWord; ++k) {
+                const uint32_t palIdx = w & bitMask;
+                if (localIsSign[palIdx]) {
+                  const uint32_t vIdx = baseV + k;
+                  placedSigns.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
+                                         baseY + static_cast<int32_t>(vIdx >> 8u),
+                                         baseZ + static_cast<int32_t>((vIdx >> 4u) & 15u),
+                                         localSid[palIdx]});
+                }
+                w >>= bitStep;
               }
             }
           }

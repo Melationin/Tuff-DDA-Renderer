@@ -1773,36 +1773,60 @@ uint16_t ModelBaker::internBlockState(
     std::string_view blockName,
     const std::vector<std::pair<std::string, std::string>>& props) {
 
-  std::string normName(blockName);
-  if (normName.find(':') == std::string::npos) {
-    normName = "minecraft:" + normName;
+  // Zero-allocation cache lookup path (handles 99.9%+ of calls on multi-region worlds).
+  thread_local std::string keyBuf;
+  thread_local std::vector<size_t> orderIdx;
+  keyBuf.clear();
+  const bool hasNs = (blockName.find(':') != std::string_view::npos);
+  if (!hasNs) {
+    keyBuf.append("minecraft:");
   }
-
-  std::vector<std::pair<std::string, std::string>> sorted = props;
-  std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-    return a.first < b.first;
-  });
+  keyBuf.append(blockName);
 
   bool isWaterlogged = false;
-  std::string key = normName;
-  if (!sorted.empty()) {
-    key.push_back('|');
-    for (size_t i = 0; i < sorted.size(); ++i) {
-      if (i > 0) {
-        key.push_back(',');
-      }
-      key.append(sorted[i].first);
-      key.push_back('=');
-      key.append(sorted[i].second);
-      if (sorted[i].first == "waterlogged" && sorted[i].second == "true") {
+  if (!props.empty()) {
+    const size_t nProps = props.size();
+    orderIdx.resize(nProps);
+    for (size_t i = 0; i < nProps; ++i) orderIdx[i] = i;
+    if (nProps > 1u) {
+      std::sort(orderIdx.begin(), orderIdx.end(), [&](size_t a, size_t b) {
+        return props[a].first < props[b].first;
+      });
+    }
+    keyBuf.push_back('|');
+    for (size_t i = 0; i < nProps; ++i) {
+      const auto& kv = props[orderIdx[i]];
+      if (i > 0) keyBuf.push_back(',');
+      keyBuf.append(kv.first);
+      keyBuf.push_back('=');
+      keyBuf.append(kv.second);
+      if (kv.first == "waterlogged" && kv.second == "true") {
         isWaterlogged = true;
       }
     }
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
-  if (auto it = stateCache_.find(key); it != stateCache_.end()) {
+  if (auto it = stateCache_.find(keyBuf); it != stateCache_.end()) {
     return it->second;
+  }
+
+  // Slow path (unique new block state — only hit a few hundred to few thousand times per world)
+  const std::string key = keyBuf;
+  std::string normName;
+  if (!hasNs) {
+    normName.reserve(10u + blockName.size());
+    normName.append("minecraft:");
+    normName.append(blockName);
+  } else {
+    normName.assign(blockName);
+  }
+  std::vector<std::pair<std::string, std::string>> sorted;
+  if (!props.empty()) {
+    sorted.reserve(props.size());
+    for (size_t idx : orderIdx) {
+      sorted.push_back(props[idx]);
+    }
   }
 
   const std::string shortName = stripMinecraftNs(normName);

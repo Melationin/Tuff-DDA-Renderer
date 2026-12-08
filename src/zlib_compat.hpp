@@ -10,6 +10,7 @@ using ZAvail = uint32_t;
 inline const uint8_t* zInPtr(const uint8_t* p) noexcept { return p; }
 inline uint8_t* zOutPtr(uint8_t* p) noexcept { return p; }
 inline int zInflateInit2(ZStream* s, int windowBits) noexcept { return zng_inflateInit2(s, windowBits); }
+inline int zInflateReset(ZStream* s) noexcept { return zng_inflateReset(s); }
 inline int zInflate(ZStream* s, int flush) noexcept { return zng_inflate(s, flush); }
 inline int zInflateEnd(ZStream* s) noexcept { return zng_inflateEnd(s); }
 inline size_t zCompressBound(size_t srcLen) noexcept { return static_cast<size_t>(zng_compressBound(srcLen)); }
@@ -28,6 +29,7 @@ using ZAvail = uInt;
 inline Bytef* zInPtr(const uint8_t* p) noexcept { return const_cast<Bytef*>(p); }
 inline Bytef* zOutPtr(uint8_t* p) noexcept { return p; }
 inline int zInflateInit2(ZStream* s, int windowBits) noexcept { return inflateInit2(s, windowBits); }
+inline int zInflateReset(ZStream* s) noexcept { return inflateReset(s); }
 inline int zInflate(ZStream* s, int flush) noexcept { return inflate(s, flush); }
 inline int zInflateEnd(ZStream* s) noexcept { return inflateEnd(s); }
 inline size_t zCompressBound(size_t srcLen) noexcept { return static_cast<size_t>(compressBound(static_cast<uLong>(srcLen))); }

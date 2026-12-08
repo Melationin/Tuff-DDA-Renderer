@@ -23,6 +23,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -127,12 +128,26 @@ public:
   }
 
   uint16_t readU16() {
+    if (outEnd_ - outPos_ >= 2u) {
+      const uint8_t* p = outBuf_.data() + outPos_;
+      outPos_ += 2u;
+      return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+    }
     uint8_t b[2];
     readBytes(b, 2);
     return static_cast<uint16_t>((static_cast<uint16_t>(b[0]) << 8) | b[1]);
   }
 
   int32_t readI32() {
+    if (outEnd_ - outPos_ >= 4u) {
+      const uint8_t* p = outBuf_.data() + outPos_;
+      outPos_ += 4u;
+      const uint32_t v = (static_cast<uint32_t>(p[0]) << 24) |
+                         (static_cast<uint32_t>(p[1]) << 16) |
+                         (static_cast<uint32_t>(p[2]) << 8)  |
+                         static_cast<uint32_t>(p[3]);
+      return static_cast<int32_t>(v);
+    }
     uint8_t b[4];
     readBytes(b, 4);
     const uint32_t v = (static_cast<uint32_t>(b[0]) << 24) |
@@ -178,14 +193,37 @@ public:
     const uint16_t len = readU16();
     out.resize(len);
     if (len > 0) {
-      readBytes(reinterpret_cast<uint8_t*>(out.data()), len);
+      if (outEnd_ - outPos_ >= len) {
+        std::memcpy(out.data(), outBuf_.data() + outPos_, len);
+        outPos_ += len;
+      } else {
+        readBytes(reinterpret_cast<uint8_t*>(out.data()), len);
+      }
     }
+  }
+
+  // Zero-copy view into internal buffer (valid only until the next stream read/skip).
+  std::string_view readStringView(std::string& fallback) {
+    const uint16_t len = readU16();
+    if (len == 0u) return {};
+    if (outEnd_ - outPos_ >= len) {
+      const char* p = reinterpret_cast<const char*>(outBuf_.data() + outPos_);
+      outPos_ += len;
+      return std::string_view(p, len);
+    }
+    fallback.resize(len);
+    readBytes(reinterpret_cast<uint8_t*>(fallback.data()), len);
+    return fallback;
   }
 
   void skipString() {
     const uint16_t len = readU16();
     if (len > 0) {
-      skipBytes(len);
+      if (outEnd_ - outPos_ >= len) {
+        outPos_ += len;
+      } else {
+        skipBytes(len);
+      }
     }
   }
 
@@ -214,6 +252,10 @@ public:
   }
 
   void skipBytes(size_t n) {
+    if (outEnd_ - outPos_ >= n) {
+      outPos_ += n;
+      return;
+    }
     while (n > 0) {
       const size_t avail = outEnd_ - outPos_;
       if (avail > 0) {
@@ -404,16 +446,17 @@ bool readVec3i(ZlibFileStream& s, uint8_t tagType, int32_t& x, int32_t& y, int32
 
 uint16_t internPaletteEntry(ZlibFileStream& s, ModelBaker& baker,
                             std::string& keyBuf, std::string& valBuf,
+                            std::string& blockNameBuf,
                             std::vector<std::pair<std::string, std::string>>& propsScratch) {
-  std::string blockName;
+  blockNameBuf.clear();
   propsScratch.clear();
   while (true) {
     const uint8_t t = s.readU8();
     if (t == 0u) break;
-    s.readString(keyBuf);
-    if (keyBuf == "Name" && t == 8u) {
-      s.readString(blockName);
-    } else if (keyBuf == "Properties" && t == 10u) {
+    const std::string_view key = s.readStringView(keyBuf);
+    if (t == 8u && key == "Name") {
+      s.readString(blockNameBuf);
+    } else if (t == 10u && key == "Properties") {
       while (true) {
         const uint8_t pt = s.readU8();
         if (pt == 0u) break;
@@ -431,8 +474,8 @@ uint16_t internPaletteEntry(ZlibFileStream& s, ModelBaker& baker,
       s.skipPayload(t, 2);
     }
   }
-  if (blockName.empty()) return 0u;
-  return baker.internBlockState(blockName, propsScratch);
+  if (blockNameBuf.empty()) return 0u;
+  return baker.internBlockState(blockNameBuf, propsScratch);
 }
 
 std::string readItemCompoundId(ZlibFileStream& s, std::string& keyBuf, std::string& valBuf) {
@@ -740,45 +783,100 @@ void parseSignTextCompound(ZlibFileStream& s, SignFaceText& out, std::string& ke
 
 bool parseTileEntitySignCompound(ZlibFileStream& s,
                                  SchematicSign& out,
+                                 bool& outDirty,
                                  std::string& keyBuf,
                                  std::string& valBuf) {
-  out = SchematicSign{};
-  std::string teId;
+  if (outDirty) {
+    out = SchematicSign{};
+    outDirty = false;
+  }
+  int32_t tx = 0, ty = 0, tz = 0;
   bool hx = false, hy = false, hz = false;
+  bool isSignId = false;
+  bool skipRest = false;
+
   while (true) {
     const uint8_t t = s.readU8();
     if (t == 0u) break;
-    s.readString(keyBuf);
-    if (keyBuf == "id" && t == 8u) {
-      s.readString(teId);
-    } else if (keyBuf == "x" && ZlibFileStream::isIntType(t)) {
-      out.x = static_cast<int32_t>(s.readIntByType(t));
-      hx = true;
-    } else if (keyBuf == "y" && ZlibFileStream::isIntType(t)) {
-      out.y = static_cast<int32_t>(s.readIntByType(t));
-      hy = true;
-    } else if (keyBuf == "z" && ZlibFileStream::isIntType(t)) {
-      out.z = static_cast<int32_t>(s.readIntByType(t));
-      hz = true;
-    } else if (keyBuf == "front_text" && t == 10u) {
-      parseSignTextCompound(s, out.front, keyBuf, valBuf);
-    } else if (keyBuf == "back_text" && t == 10u) {
-      parseSignTextCompound(s, out.back, keyBuf, valBuf);
-    } else if (keyBuf == "Color" && t == 8u) {
-      s.readString(out.front.color);
-    } else if (keyBuf == "GlowingText" && ZlibFileStream::isIntType(t)) {
-      out.front.glowing = (s.readIntByType(t) != 0);
-    } else if ((keyBuf == "Text1" || keyBuf == "Text2" || keyBuf == "Text3" || keyBuf == "Text4") && t == 8u) {
-      const size_t idx = static_cast<size_t>(keyBuf[4] - '1');
-      s.readString(valBuf);
-      out.front.lines[idx] = extractSignLinePlainText(valBuf);
-    } else {
+    if (skipRest) {
+      s.skipString();
       s.skipPayload(t, 3);
+      continue;
+    }
+    const std::string_view key = s.readStringView(keyBuf);
+    switch (key.size()) {
+    case 1u:
+      if (ZlibFileStream::isIntType(t)) {
+        const char c = key[0];
+        if (c == 'x') { tx = static_cast<int32_t>(s.readIntByType(t)); hx = true; continue; }
+        if (c == 'y') { ty = static_cast<int32_t>(s.readIntByType(t)); hy = true; continue; }
+        if (c == 'z') { tz = static_cast<int32_t>(s.readIntByType(t)); hz = true; continue; }
+      }
+      s.skipPayload(t, 3);
+      continue;
+    case 2u:
+      if (t == 8u && key[0] == 'i' && key[1] == 'd') {
+        const std::string_view idView = s.readStringView(valBuf);
+        if (idView.find("sign") != std::string_view::npos) {
+          isSignId = true;
+        } else {
+          skipRest = true;
+        }
+        continue;
+      }
+      s.skipPayload(t, 3);
+      continue;
+    case 5u:
+      if (t == 8u && key == "Color") {
+        s.readString(out.front.color);
+        outDirty = true;
+        continue;
+      }
+      if (t == 8u && key[0] == 'T' && key[1] == 'e' && key[2] == 'x' && key[3] == 't' &&
+          key[4] >= '1' && key[4] <= '4') {
+        const size_t idx = static_cast<size_t>(key[4] - '1');
+        s.readString(valBuf);
+        out.front.lines[idx] = extractSignLinePlainText(valBuf);
+        outDirty = true;
+        continue;
+      }
+      s.skipPayload(t, 3);
+      continue;
+    case 9u:
+      if (t == 10u && key == "back_text") {
+        parseSignTextCompound(s, out.back, keyBuf, valBuf);
+        outDirty = true;
+        continue;
+      }
+      s.skipPayload(t, 3);
+      continue;
+    case 10u:
+      if (t == 10u && key == "front_text") {
+        parseSignTextCompound(s, out.front, keyBuf, valBuf);
+        outDirty = true;
+        continue;
+      }
+      s.skipPayload(t, 3);
+      continue;
+    case 11u:
+      if (ZlibFileStream::isIntType(t) && key == "GlowingText") {
+        out.front.glowing = (s.readIntByType(t) != 0);
+        outDirty = true;
+        continue;
+      }
+      s.skipPayload(t, 3);
+      continue;
+    default:
+      s.skipPayload(t, 3);
+      continue;
     }
   }
-  if (!hx || !hy || !hz) return false;
-  if (teId.find("sign") == std::string::npos) return false;
-  return out.front.hasAnyText() || out.back.hasAnyText();
+  if (!isSignId || !hx || !hy || !hz || !outDirty) return false;
+  if (!out.front.hasAnyText() && !out.back.hasAnyText()) return false;
+  out.x = tx;
+  out.y = ty;
+  out.z = tz;
+  return true;
 }
 
 // Compact pre-packed DDA brick produced directly by region worker threads (no PackedSection copy).
@@ -796,6 +894,7 @@ struct RegionBrickResult {
   int32_t maxX = 0, maxY = 0, maxZ = 0;
   uint64_t nonAirBlocks = 0;
   bool valid = false;
+  bool isFirstSlice = true;
   std::vector<DirectBrick> bricks;
   std::vector<uint32_t> words;
 
@@ -810,12 +909,20 @@ struct RawBuffer {
   size_t size = 0;
 };
 
-struct RegionJob {
-  size_t regionIdx = 0;
+struct SharedRegionData {
   int32_t ox = 0, oy = 0, oz = 0;
   int32_t sx = 0, sy = 0, sz = 0;
   std::vector<uint16_t> palette;
   RawBuffer rawStates;
+  std::atomic<uint32_t> remainingSlices{1u};
+};
+
+struct RegionJob {
+  size_t sliceIdx = 0;
+  int32_t dyStart = 0;
+  int32_t dyEnd = 0; // exclusive; 0 => full region [0, absY)
+  bool isFirstSlice = true;
+  std::shared_ptr<SharedRegionData> shared;
 };
 
 void packBrickIntoWords(const uint16_t voxels[4096],
@@ -866,11 +973,12 @@ void packBrickIntoWords(const uint16_t voxels[4096],
   outPackInfo = bpeLog2 | (palWords << 3u);
   const size_t baseOff = outWords.size();
   const uint32_t totalWords = palWords + idxWords;
-  outWords.resize(baseOff + totalWords);
   outWordOffset = static_cast<uint32_t>(baseOff);
   outWordCount = static_cast<uint16_t>(totalWords);
 
-  uint32_t* dst = outWords.data() + baseOff;
+  // Pack into an L1-resident stack buffer (<= 8 KB) then insert once, avoiding vector::resize zero-fill!
+  uint32_t tmpBuf[2048];
+  uint32_t* dst = tmpBuf;
   if (bpeLog2 == 4u) {
     for (size_t i = 0; i < 2048u; ++i) {
       dst[i] = static_cast<uint32_t>(voxels[i * 2u]) |
@@ -920,6 +1028,7 @@ void packBrickIntoWords(const uint16_t voxels[4096],
       }
     }
   }
+  outWords.insert(outWords.end(), tmpBuf, tmpBuf + totalWords);
 
   const uint32_t resetCount = std::min<uint32_t>(uniqueCount, 257u);
   for (uint32_t k = 0; k < resetCount; ++k) {
@@ -952,20 +1061,38 @@ void unpackDirectBrick(const uint32_t* src, uint32_t packInfo, uint16_t outVoxel
   }
 }
 
+struct WorkerScratch {
+  std::vector<int16_t> stateToPal;
+  std::vector<std::unique_ptr<uint16_t[]>> freePool;
+  std::vector<uint32_t> touchedSlots;
+
+  WorkerScratch() : stateToPal(4096, -1) {}
+};
+
 void decodeRegionToDirectBricks(const RegionJob& job,
-                                std::vector<int16_t>& stateToPal,
+                                WorkerScratch& scratch,
                                 RegionBrickResult& out) {
+  std::vector<int16_t>& stateToPal = scratch.stateToPal;
   out = RegionBrickResult{};
-  const int32_t absX = std::abs(job.sx);
-  const int32_t absY = std::abs(job.sy);
-  const int32_t absZ = std::abs(job.sz);
-  if (absX == 0 || absY == 0 || absZ == 0 || job.palette.empty() || job.rawStates.size == 0) {
+  out.isFirstSlice = job.isFirstSlice;
+  if (!job.shared) return;
+  const SharedRegionData& rd = *job.shared;
+  const int32_t absX = std::abs(rd.sx);
+  const int32_t absY = std::abs(rd.sy);
+  const int32_t absZ = std::abs(rd.sz);
+  if (absX == 0 || absY == 0 || absZ == 0 || rd.palette.empty() || rd.rawStates.size == 0) {
     return;
   }
 
-  const int32_t loX = job.ox + ((job.sx < 0) ? (job.sx + 1) : 0);
-  const int32_t loY = job.oy + ((job.sy < 0) ? (job.sy + 1) : 0);
-  const int32_t loZ = job.oz + ((job.sz < 0) ? (job.sz + 1) : 0);
+  const int32_t dyBegin = std::clamp(job.dyStart, 0, absY);
+  const int32_t dyEnd = (job.dyEnd > 0) ? std::clamp(job.dyEnd, dyBegin, absY) : absY;
+  if (dyBegin >= dyEnd) {
+    return;
+  }
+
+  const int32_t loX = rd.ox + ((rd.sx < 0) ? (rd.sx + 1) : 0);
+  const int32_t loY = rd.oy + ((rd.sy < 0) ? (rd.sy + 1) : 0);
+  const int32_t loZ = rd.oz + ((rd.sz < 0) ? (rd.sz + 1) : 0);
   out.minX = loX;
   out.minY = loY;
   out.minZ = loZ;
@@ -974,15 +1101,15 @@ void decodeRegionToDirectBricks(const RegionJob& job,
   out.maxZ = loZ + absZ - 1;
   out.valid = true;
 
-  const uint32_t bits = (job.palette.size() <= 1u)
+  const uint32_t bits = (rd.palette.size() <= 1u)
                             ? 2u
-                            : std::max<uint32_t>(2u, static_cast<uint32_t>(std::bit_width(job.palette.size() - 1u)));
+                            : std::max<uint32_t>(2u, static_cast<uint32_t>(std::bit_width(rd.palette.size() - 1u)));
   const uint64_t mask = (uint64_t{1} << bits) - 1ULL;
   const uint64_t volume = static_cast<uint64_t>(absX) * static_cast<uint64_t>(absY) * static_cast<uint64_t>(absZ);
-  const uint8_t* wordsPtr = job.rawStates.data.get();
-  const size_t wordCount = job.rawStates.size / 8u;
-  const size_t palSize = job.palette.size();
-  const uint16_t* palData = job.palette.data();
+  const uint8_t* wordsPtr = rd.rawStates.data.get();
+  const size_t wordCount = rd.rawStates.size / 8u;
+  const size_t palSize = rd.palette.size();
+  const uint16_t* palData = rd.palette.data();
   const bool zeroIsAir = (palData[0] == 0u);
 
   const int32_t minSx = floorDiv16(loX);
@@ -1002,11 +1129,14 @@ void decodeRegionToDirectBricks(const RegionJob& job,
   };
   const size_t stripCount = static_cast<size_t>(numSx) * static_cast<size_t>(numSz);
   std::vector<StripSection> strip(stripCount);
-  std::vector<uint32_t> touchedSlots;
-  touchedSlots.reserve(std::min<size_t>(stripCount, 4096u));
+  std::vector<uint32_t>& touchedSlots = scratch.touchedSlots;
+  touchedSlots.clear();
+  if (touchedSlots.capacity() < std::min<size_t>(stripCount, 4096u)) {
+    touchedSlots.reserve(std::min<size_t>(stripCount, 4096u));
+  }
 
-  // Reusable pool of 8KB section scratch blocks within this worker (eliminates malloc churn)
-  std::vector<std::unique_ptr<uint16_t[]>> freePool;
+  // Persistent per-worker pool of 8KB section scratch blocks (eliminates malloc/VirtualFree churn!)
+  std::vector<std::unique_ptr<uint16_t[]>>& freePool = scratch.freePool;
 
   auto flushStrip = [&](int32_t sySec) {
     for (uint32_t slotIdx : touchedSlots) {
@@ -1042,15 +1172,16 @@ void decodeRegionToDirectBricks(const RegionJob& job,
     touchedSlots.clear();
   };
 
-  size_t curWordIdx = 0;
-  uint64_t w0 = (wordCount > 0) ? loadBe64(wordsPtr) : 0ULL;
-  uint64_t w1 = (wordCount > 1) ? loadBe64(wordsPtr + 8) : 0ULL;
+  uint64_t index = static_cast<uint64_t>(dyBegin) * static_cast<uint64_t>(absZ) * static_cast<uint64_t>(absX);
+  uint64_t bit = index * static_cast<uint64_t>(bits);
+  size_t curWordIdx = static_cast<size_t>(bit >> 6);
+  uint64_t w0 = (curWordIdx < wordCount) ? loadBe64(wordsPtr + curWordIdx * 8u) : 0ULL;
+  uint64_t w1 = (curWordIdx + 1u < wordCount) ? loadBe64(wordsPtr + (curWordIdx + 1u) * 8u) : 0ULL;
 
-  uint64_t index = 0;
   uint64_t nonAirCount = 0;
   int32_t activeSySec = INT32_MIN;
 
-  for (int32_t dy = 0; dy < absY; ++dy) {
+  for (int32_t dy = dyBegin; dy < dyEnd; ++dy) {
     const int32_t wy = loY + dy;
     const int32_t sySec = floorDiv16(wy);
     if (sySec != activeSySec) {
@@ -1077,7 +1208,6 @@ void decodeRegionToDirectBricks(const RegionJob& job,
 
       for (int32_t dx = 0; dx < absX;) {
         if (index >= volume) break;
-        const uint64_t bit = index * static_cast<uint64_t>(bits);
         const size_t wIdx = static_cast<size_t>(bit >> 6);
         if (wIdx >= wordCount) break;
         if (wIdx != curWordIdx) {
@@ -1113,6 +1243,7 @@ void decodeRegionToDirectBricks(const RegionJob& job,
             const uint64_t step = std::min(skipVox, remRow);
             dx += static_cast<int32_t>(step);
             index += step;
+            bit += step * static_cast<uint64_t>(bits);
             continue;
           }
         }
@@ -1123,6 +1254,7 @@ void decodeRegionToDirectBricks(const RegionJob& job,
         }
         id &= mask;
         ++index;
+        bit += bits;
         if (id >= palSize) {
           ++dx;
           continue;
@@ -1157,13 +1289,9 @@ void decodeRegionToDirectBricks(const RegionJob& job,
         }
         const uint32_t lx = static_cast<uint32_t>(wx & 15);
         const size_t vIdx = static_cast<size_t>(lyOff | lzOff | lx);
-        if (curVox[vIdx] == 0u) {
-          ++curStrip->nonAir;
-          ++nonAirCount;
-        }
-        if (sid != curStrip->firstSid) {
-          curStrip->allSame = false;
-        }
+        ++curStrip->nonAir;
+        ++nonAirCount;
+        curStrip->allSame &= (sid == curStrip->firstSid);
         curVox[vIdx] = sid;
         curStrip->occMask |= (1ULL << (bzBitBase + (lx >> 2)));
         ++dx;
@@ -1173,8 +1301,14 @@ void decodeRegionToDirectBricks(const RegionJob& job,
   if (activeSySec != INT32_MIN) {
     flushStrip(activeSySec);
   }
-  out.bricks.shrink_to_fit();
-  out.words.shrink_to_fit();
+  // Keep worker freePool bounded (<= 256 sections = 2 MB per worker)
+  if (freePool.size() > 256u) {
+    freePool.resize(256u);
+  }
+  // Avoid expensive shrink_to_fit realloc+memcpy on normal slices; only reclaim huge excess (>4 MB).
+  if ((out.words.capacity() - out.words.size()) * sizeof(uint32_t) > 4u * kMb) {
+    out.words.shrink_to_fit();
+  }
   out.nonAirBlocks = nonAirCount;
 }
 
@@ -1198,7 +1332,7 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
   // Memory budget policy (default 4096 MB = 4 GB)
   const size_t fixedOverheadBytes = 192u * kMb;
   const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
-  uint32_t numWorkers = std::clamp(hwThreads > 1u ? hwThreads - 1u : 1u, 1u, 12u);
+  uint32_t numWorkers = std::clamp(hwThreads > 1u ? hwThreads - 1u : 1u, 1u, 16u);
   if (memoryLimitBytes > 0) {
     const size_t workerBudget = memoryLimitBytes / 8u;
     const uint32_t maxByRam = std::max<uint32_t>(1u, static_cast<uint32_t>(workerBudget / (24u * kMb)));
@@ -1306,8 +1440,16 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
     return chosen;
   };
 
+  auto releaseSliceRefLocked = [&](std::shared_ptr<SharedRegionData>& shared) {
+    if (shared && shared->remainingSlices.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+      releaseRawBufferLocked(shared->rawStates);
+      std::vector<uint16_t>().swap(shared->palette);
+    }
+    shared.reset();
+  };
+
   auto workerFn = [&]() {
-    std::vector<int16_t> stateToPal(4096, -1);
+    WorkerScratch scratch;
     while (true) {
       RegionJob job;
       {
@@ -1324,28 +1466,27 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
 
       RegionBrickResult res;
       try {
-        decodeRegionToDirectBricks(job, stateToPal, res);
+        decodeRegionToDirectBricks(job, scratch, res);
       } catch (const std::exception& e) {
         std::lock_guard<std::mutex> lk(mtx);
         if (!abortFlag) {
           abortFlag = true;
           workerError = e.what();
         }
-        releaseRawBufferLocked(job.rawStates);
+        releaseSliceRefLocked(job.shared);
         cvProducer.notify_all();
         cvWorker.notify_all();
         return;
       }
 
-      std::vector<uint16_t>().swap(job.palette);
       const size_t resBytes = res.memoryBytes();
 
       {
         std::lock_guard<std::mutex> lk(mtx);
-        releaseRawBufferLocked(job.rawStates);
+        releaseSliceRefLocked(job.shared);
         finishedBrickBytes += resBytes;
-        if (job.regionIdx < results.size()) {
-          results[job.regionIdx] = std::move(res);
+        if (job.sliceIdx < results.size()) {
+          results[job.sliceIdx] = std::move(res);
         }
         if (memoryLimitBytes > 0 && fixedOverheadBytes + finishedBrickBytes > memoryLimitBytes) {
           abortFlag = true;
@@ -1368,6 +1509,12 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
     {
       std::lock_guard<std::mutex> lk(mtx);
       producerDone = true;
+      if (abortFlag) {
+        while (!jobQueue.empty()) {
+          releaseSliceRefLocked(jobQueue.front().shared);
+          jobQueue.pop_front();
+        }
+      }
       rawPool.clear();
       pooledRawBytes = 0;
     }
@@ -1381,10 +1528,36 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
   };
 
   bool isLitematic = false;
-  size_t regionCount = 0;
+  size_t sliceCount = 0;
   std::string keyBuf;
   std::string valBuf;
+  std::string blockNameBuf;
   std::vector<std::pair<std::string, std::string>> propsScratch;
+  SchematicSign signScratch;
+  bool signScratchDirty = false;
+  std::vector<RegionJob> tinyBatch;
+  tinyBatch.reserve(64u);
+
+  auto flushTinyBatch = [&]() {
+    if (tinyBatch.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      if (abortFlag) {
+        for (auto& j : tinyBatch) releaseSliceRefLocked(j.shared);
+        tinyBatch.clear();
+        throw StreamError(workerError.empty() ? "Aborted due to memory limit" : workerError);
+      }
+      const size_t baseIdx = sliceCount;
+      sliceCount += tinyBatch.size();
+      results.resize(sliceCount);
+      for (size_t i = 0; i < tinyBatch.size(); ++i) {
+        tinyBatch[i].sliceIdx = baseIdx + i;
+        jobQueue.push_back(std::move(tinyBatch[i]));
+      }
+    }
+    tinyBatch.clear();
+    cvWorker.notify_all();
+  };
 
   try {
     const uint8_t rootType = stream.readU8();
@@ -1420,8 +1593,9 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
             continue;
           }
 
-          RegionJob job{};
+          auto shared = std::make_shared<SharedRegionData>();
           bool hasPos = false, hasSize = false, hasStates = false;
+          bool hasPalette = false, paletteHasAnySign = false;
           std::vector<SchematicEntity> regionEntities;
           std::vector<SchematicSign> regionSigns;
 
@@ -1430,29 +1604,33 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
             if (ft == 0u) break;
             stream.readString(keyBuf);
             if (keyBuf == "Position") {
-              hasPos = readVec3i(stream, ft, job.ox, job.oy, job.oz, valBuf);
+              hasPos = readVec3i(stream, ft, shared->ox, shared->oy, shared->oz, valBuf);
             } else if (keyBuf == "Size") {
-              hasSize = readVec3i(stream, ft, job.sx, job.sy, job.sz, valBuf);
+              hasSize = readVec3i(stream, ft, shared->sx, shared->sy, shared->sz, valBuf);
             } else if (keyBuf == "BlockStatePalette" && ft == 9u) {
               const uint8_t et = stream.readU8();
               const int32_t count = stream.readI32();
               if (count < 0) throw StreamError("Negative palette length");
-              job.palette.resize(static_cast<size_t>(count), 0u);
+              shared->palette.resize(static_cast<size_t>(count), 0u);
               for (int32_t i = 0; i < count; ++i) {
                 if (et == 10u) {
-                  job.palette[static_cast<size_t>(i)] =
-                      internPaletteEntry(stream, baker, keyBuf, valBuf, propsScratch);
+                  shared->palette[static_cast<size_t>(i)] =
+                      internPaletteEntry(stream, baker, keyBuf, valBuf, blockNameBuf, propsScratch);
+                  if (!paletteHasAnySign && blockNameBuf.find("sign") != std::string::npos) {
+                    paletteHasAnySign = true;
+                  }
                 } else {
                   stream.skipPayload(et, 3);
                 }
               }
+              hasPalette = true;
             } else if (keyBuf == "BlockStates" && ft == 12u) {
               const int32_t n = stream.readI32();
               if (n < 0) throw StreamError("Negative BlockStates length");
               const size_t rawBytes = static_cast<size_t>(n) * 8u;
               if (rawBytes > 0) {
-                job.rawStates = acquireRawBuffer(rawBytes);
-                stream.readBytes(job.rawStates.data.get(), rawBytes);
+                shared->rawStates = acquireRawBuffer(rawBytes);
+                stream.readBytes(shared->rawStates.data.get(), rawBytes);
               }
               hasStates = true;
             } else if (keyBuf == "Entities" && ft == 9u) {
@@ -1471,17 +1649,21 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
                 }
               }
             } else if (keyBuf == "TileEntities" && ft == 9u) {
-              const uint8_t et = stream.readU8();
-              const int32_t count = stream.readI32();
-              if (count < 0) throw StreamError("Negative TileEntities list length");
-              for (int32_t i = 0; i < count; ++i) {
-                if (et == 10u) {
-                  SchematicSign sign;
-                  if (parseTileEntitySignCompound(stream, sign, keyBuf, valBuf)) {
-                    regionSigns.push_back(std::move(sign));
+              if (hasPalette && !paletteHasAnySign) {
+                stream.skipPayload(ft, 2);
+              } else {
+                const uint8_t et = stream.readU8();
+                const int32_t count = stream.readI32();
+                if (count < 0) throw StreamError("Negative TileEntities list length");
+                for (int32_t i = 0; i < count; ++i) {
+                  if (et == 10u) {
+                    if (parseTileEntitySignCompound(stream, signScratch, signScratchDirty, keyBuf, valBuf)) {
+                      regionSigns.push_back(std::move(signScratch));
+                      signScratchDirty = true;
+                    }
+                  } else {
+                    stream.skipPayload(et, 3);
                   }
-                } else {
-                  stream.skipPayload(et, 3);
                 }
               }
             } else {
@@ -1491,9 +1673,9 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
           }
 
           if (hasPos && hasSize && (!regionEntities.empty() || !regionSigns.empty())) {
-            const int32_t loX = job.ox + ((job.sx < 0) ? (job.sx + 1) : 0);
-            const int32_t loY = job.oy + ((job.sy < 0) ? (job.sy + 1) : 0);
-            const int32_t loZ = job.oz + ((job.sz < 0) ? (job.sz + 1) : 0);
+            const int32_t loX = shared->ox + ((shared->sx < 0) ? (shared->sx + 1) : 0);
+            const int32_t loY = shared->oy + ((shared->sy < 0) ? (shared->sy + 1) : 0);
+            const int32_t loZ = shared->oz + ((shared->sz < 0) ? (shared->sz + 1) : 0);
             for (auto& ent : regionEntities) {
               ent.x += static_cast<double>(loX);
               ent.y += static_cast<double>(loY);
@@ -1513,27 +1695,97 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
             }
           }
 
-          if (!hasPos || !hasSize || !hasStates || job.sx == 0 || job.sy == 0 || job.sz == 0) {
-            if (job.rawStates.data) {
+          if (!hasPos || !hasSize || !hasStates || shared->sx == 0 || shared->sy == 0 || shared->sz == 0) {
+            if (shared->rawStates.data) {
               std::lock_guard<std::mutex> lk(mtx);
-              releaseRawBufferLocked(job.rawStates);
+              releaseRawBufferLocked(shared->rawStates);
               cvProducer.notify_all();
             }
             continue;
           }
 
+          // Split large regions along exact 16-voxel Y-section boundaries so single-region
+          // schematics (and tail regions of multi-region worlds) utilize all worker cores!
+          const int32_t absX = std::abs(shared->sx);
+          const int32_t absY = std::abs(shared->sy);
+          const int32_t absZ = std::abs(shared->sz);
+          const int32_t loY = shared->oy + ((shared->sy < 0) ? (shared->sy + 1) : 0);
+          const int32_t minSySec = floorDiv16(loY);
+          const int32_t maxSySec = floorDiv16(loY + absY - 1);
+          const int32_t numSySec = maxSySec - minSySec + 1;
+          const uint64_t vol = static_cast<uint64_t>(absX) * static_cast<uint64_t>(absY) * static_cast<uint64_t>(absZ);
+
+          // Batch tiny 1-section regions (e.g. 54k-region schematics) to eliminate per-region lock/wake overhead.
+          if (vol <= 65536ULL) {
+            shared->remainingSlices.store(1u, std::memory_order_relaxed);
+            RegionJob job{};
+            job.dyStart = 0;
+            job.dyEnd = absY;
+            job.isFirstSlice = true;
+            job.shared = std::move(shared);
+            tinyBatch.push_back(std::move(job));
+            if (tinyBatch.size() >= 64u) {
+              flushTinyBatch();
+            }
+            continue;
+          }
+          flushTinyBatch();
+
+          uint32_t numSlices = 1u;
+          if (numWorkers > 1u && numSySec >= 2 && vol >= 2'000'000ULL) {
+            const uint32_t maxByVol = static_cast<uint32_t>(std::min<uint64_t>(numWorkers, vol / 2'000'000ULL));
+            numSlices = std::clamp<uint32_t>(
+                maxByVol, 1u, std::min<uint32_t>(numWorkers, static_cast<uint32_t>(numSySec)));
+          }
+
           {
             std::lock_guard<std::mutex> lk(mtx);
             if (abortFlag) {
-              releaseRawBufferLocked(job.rawStates);
+              releaseRawBufferLocked(shared->rawStates);
               throw StreamError(workerError.empty() ? "Aborted due to memory limit" : workerError);
             }
-            job.regionIdx = regionCount++;
-            results.resize(regionCount);
-            jobQueue.push_back(std::move(job));
+            // Adaptive slice cap: when workers already have queued work (multi-region worlds),
+            // avoid over-slicing so we keep single-thread zlib L3/turbo headroom and low slice churn.
+            if (numSlices > 1u && jobQueue.size() >= numWorkers) {
+              numSlices = 1u;
+            } else if (numSlices > 4u && jobQueue.size() >= 2u) {
+              numSlices = 4u;
+            }
+            shared->remainingSlices.store(numSlices, std::memory_order_relaxed);
+            const size_t baseSliceIdx = sliceCount;
+            sliceCount += numSlices;
+            results.resize(sliceCount);
+            if (numSlices == 1u) {
+              RegionJob job{};
+              job.sliceIdx = baseSliceIdx;
+              job.dyStart = 0;
+              job.dyEnd = absY;
+              job.isFirstSlice = true;
+              job.shared = std::move(shared);
+              jobQueue.push_back(std::move(job));
+            } else {
+              for (uint32_t s = 0; s < numSlices; ++s) {
+                const int32_t secStart = minSySec + static_cast<int32_t>((static_cast<int64_t>(s) * numSySec) / numSlices);
+                const int32_t secEndExcl = minSySec + static_cast<int32_t>((static_cast<int64_t>(s + 1u) * numSySec) / numSlices);
+                const int32_t wyStart = std::max(loY, secStart * 16);
+                const int32_t wyEndExcl = std::min(loY + absY, secEndExcl * 16);
+                RegionJob job{};
+                job.sliceIdx = baseSliceIdx + s;
+                job.dyStart = wyStart - loY;
+                job.dyEnd = wyEndExcl - loY;
+                job.isFirstSlice = (s == 0u);
+                job.shared = shared;
+                jobQueue.push_back(std::move(job));
+              }
+            }
           }
-          cvWorker.notify_one();
+          if (numSlices > 1u) {
+            cvWorker.notify_all();
+          } else {
+            cvWorker.notify_one();
+          }
         }
+        flushTinyBatch();
       } else {
         stream.skipPayload(t, 1);
       }
@@ -1542,6 +1794,8 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
     {
       std::lock_guard<std::mutex> lk(mtx);
       abortFlag = true;
+      for (auto& j : tinyBatch) releaseSliceRefLocked(j.shared);
+      tinyBatch.clear();
     }
     stopWorkers();
     outError = e.what();
@@ -1570,7 +1824,9 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
 
   for (const auto& r : results) {
     if (!r.valid) continue;
-    ++outMeta.regionCount;
+    if (r.isFirstSlice) {
+      ++outMeta.regionCount;
+    }
     outMeta.totalNonAirBlocks += r.nonAirBlocks;
     if (!hasAnyBounds) {
       outMeta.minX = r.minX; outMeta.minY = r.minY; outMeta.minZ = r.minZ;
@@ -1639,6 +1895,53 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
 
   for (auto& r : results) {
     if (!r.valid) continue;
+    // Fast-path bulk merge for non-overlapping region slices: ONE contiguous memcpy for all brick words!
+    bool hasOverlap = false;
+    for (const auto& db : r.bricks) {
+      const int32_t sx = signExtend21(db.secKey >> 42);
+      const int32_t sy = signExtend21(db.secKey >> 21);
+      const int32_t sz = signExtend21(db.secKey);
+      const size_t gx = static_cast<size_t>(sx - mnSx);
+      const size_t gy = static_cast<size_t>(sy - mnSy);
+      const size_t gz = static_cast<size_t>(sz - mnSz);
+      const size_t gridIdx = gx + gz * dimX + gy * static_cast<size_t>(dimX) * dimZ;
+      if (outWorld.sectionGrid[gridIdx] != 0) {
+        hasOverlap = true;
+        break;
+      }
+    }
+
+    if (!hasOverlap) {
+      const uint32_t baseWordOff = static_cast<uint32_t>(outWorld.brickVoxels.size());
+      if (!r.words.empty()) {
+        outWorld.brickVoxels.insert(outWorld.brickVoxels.end(), r.words.data(), r.words.data() + r.words.size());
+      }
+      for (const auto& db : r.bricks) {
+        const int32_t sx = signExtend21(db.secKey >> 42);
+        const int32_t sy = signExtend21(db.secKey >> 21);
+        const int32_t sz = signExtend21(db.secKey);
+        const size_t gx = static_cast<size_t>(sx - mnSx);
+        const size_t gy = static_cast<size_t>(sy - mnSy);
+        const size_t gz = static_cast<size_t>(sz - mnSz);
+        const size_t gridIdx = gx + gz * dimX + gy * static_cast<size_t>(dimX) * dimZ;
+        if (db.wordCount == 0u) {
+          outWorld.sectionGrid[gridIdx] = -(static_cast<int32_t>(db.uniformSid) + 1);
+        } else {
+          const uint32_t brickIdx = outWorld.brickCount++;
+          RaymarchBrickMeta m{};
+          m.maskLo = static_cast<uint32_t>(db.mask & 0xFFFFFFFFULL);
+          m.maskHi = static_cast<uint32_t>(db.mask >> 32u);
+          m.dataOffset = baseWordOff + db.wordOffset;
+          m.packInfo = db.packInfo;
+          outWorld.brickMeta.push_back(m);
+          outWorld.sectionGrid[gridIdx] = static_cast<int32_t>(brickIdx + 1u);
+        }
+      }
+      std::vector<DirectBrick>().swap(r.bricks);
+      std::vector<uint32_t>().swap(r.words);
+      continue;
+    }
+
     for (const auto& db : r.bricks) {
       const int32_t sx = signExtend21(db.secKey >> 42);
       const int32_t sy = signExtend21(db.secKey >> 21);
@@ -1655,10 +1958,8 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
         } else {
           const uint32_t brickIdx = outWorld.brickCount++;
           const size_t dstOff = outWorld.brickVoxels.size();
-          outWorld.brickVoxels.resize(dstOff + db.wordCount);
-          std::memcpy(outWorld.brickVoxels.data() + dstOff,
-                      r.words.data() + db.wordOffset,
-                      static_cast<size_t>(db.wordCount) * sizeof(uint32_t));
+          const uint32_t* srcPtr = r.words.data() + db.wordOffset;
+          outWorld.brickVoxels.insert(outWorld.brickVoxels.end(), srcPtr, srcPtr + db.wordCount);
           RaymarchBrickMeta m{};
           m.maskLo = static_cast<uint32_t>(db.mask & 0xFFFFFFFFULL);
           m.maskHi = static_cast<uint32_t>(db.mask >> 32u);
