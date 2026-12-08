@@ -97,6 +97,14 @@ struct AdaptiveClassifyPC {
 };
 static_assert(sizeof(AdaptiveClassifyPC) == 16, "AdaptiveClassifyPC must be 16 bytes");
 
+struct SmaaPC {
+  uint32_t width;
+  uint32_t bandRows;
+  uint32_t mode; // 0 = edge detect, 1 = area weights, 2 = linear blend
+  float threshold;
+};
+static_assert(sizeof(SmaaPC) == 16, "SmaaPC must be 16 bytes");
+
 struct EmissiveLightGpu {
   float posScale[4]; // xyz = grid-space voxel center, w = unbiased subsample weightScale
   float radCdf[4];   // rgb = linear emissive radiance, w = global power CDF in (0..1]
@@ -741,6 +749,9 @@ struct HeadlessCtx {
   AllocatedBuffer adaptQueueBuffer;
   AllocatedBuffer adaptIndirectBuffer;
   AllocatedBuffer adaptStatsReadback;
+  AllocatedBuffer smaaSrcBuffer;
+  AllocatedBuffer smaaEdgeBuffer;
+  AllocatedBuffer smaaWeightBuffer;
   AllocatedBuffer readbackBuffer;
 
   // Adaptive SSAA classify + stream-compaction pipeline
@@ -749,6 +760,13 @@ struct HeadlessCtx {
   VkPipeline adaptClassifyPipeline = VK_NULL_HANDLE;
   VkDescriptorPool adaptClassifyDescPool = VK_NULL_HANDLE;
   VkDescriptorSet adaptClassifySet = VK_NULL_HANDLE;
+
+  // Lightweight 3-pass Depth+Color SMAA compute pipeline
+  VkDescriptorSetLayout smaaSetLayout = VK_NULL_HANDLE;
+  VkPipelineLayout smaaPipelineLayout = VK_NULL_HANDLE;
+  VkPipeline smaaPipeline = VK_NULL_HANDLE;
+  VkDescriptorPool smaaDescPool = VK_NULL_HANDLE;
+  VkDescriptorSet smaaSet = VK_NULL_HANDLE;
 
   // Instanced Entity Graphics Pass resources (allocated only when entities exist in DDA mode)
   AllocatedBuffer entityVertexBuffer;
@@ -824,6 +842,10 @@ struct HeadlessCtx {
       if (adaptClassifyPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, adaptClassifyPipeline, nullptr);
       if (adaptClassifyPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, adaptClassifyPipelineLayout, nullptr);
       if (adaptClassifySetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, adaptClassifySetLayout, nullptr);
+      if (smaaDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, smaaDescPool, nullptr);
+      if (smaaPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, smaaPipeline, nullptr);
+      if (smaaPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, smaaPipelineLayout, nullptr);
+      if (smaaSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, smaaSetLayout, nullptr);
       if (entityDrawPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, entityDrawPipeline, nullptr);
       if (entityDrawPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, entityDrawPipelineLayout, nullptr);
       if (entityDrawSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, entityDrawSetLayout, nullptr);
@@ -857,6 +879,9 @@ struct HeadlessCtx {
     destroyBuf(entityIndexBuffer);
     destroyBuf(entityVertexBuffer);
     destroyBuf(adaptStatsReadback);
+    destroyBuf(smaaWeightBuffer);
+    destroyBuf(smaaEdgeBuffer);
+    destroyBuf(smaaSrcBuffer);
     destroyBuf(adaptIndirectBuffer);
     destroyBuf(adaptQueueBuffer);
     destroyBuf(adaptAccumBuffer);
@@ -1688,6 +1713,98 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, adaptClassifySet, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &indInfo, nullptr},
     };
     vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+    return true;
+  }
+
+  bool createSmaaPipeline(const std::filesystem::path& shaderDir, std::string& error) {
+    const VkDescriptorSetLayoutBinding bindings[5] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dslci.bindingCount = 5;
+    dslci.pBindings = bindings;
+    VkResult res = vkCreateDescriptorSetLayout(device, &dslci, nullptr, &smaaSetLayout);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateDescriptorSetLayout(smaa) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SmaaPC)};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &smaaSetLayout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    res = vkCreatePipelineLayout(device, &plci, nullptr, &smaaPipelineLayout);
+    if (res != VK_SUCCESS) {
+      error = "vkCreatePipelineLayout(smaa) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    std::vector<uint32_t> code;
+    if (!readSpirvWords(resolveShaderPathByName(shaderDir, "smaa_post.comp.spv"), code, error)) {
+      return false;
+    }
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smci.codeSize = code.size() * sizeof(uint32_t);
+    smci.pCode = code.data();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    res = vkCreateShaderModule(device, &smci, nullptr, &mod);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateShaderModule(smaa_post) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = mod;
+    cpci.stage.pName = "main";
+    cpci.layout = smaaPipelineLayout;
+    res = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &smaaPipeline);
+    vkDestroyShaderModule(device, mod, nullptr);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateComputePipelines(smaa_post) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &poolSize;
+    res = vkCreateDescriptorPool(device, &dpci, nullptr, &smaaDescPool);
+    if (res != VK_SUCCESS) {
+      error = "vkCreateDescriptorPool(smaa) failed: " + vkResultStr(res);
+      return false;
+    }
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = smaaDescPool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &smaaSetLayout;
+    res = vkAllocateDescriptorSets(device, &dsai, &smaaSet);
+    if (res != VK_SUCCESS) {
+      error = "vkAllocateDescriptorSets(smaa) failed: " + vkResultStr(res);
+      return false;
+    }
+
+    const VkDescriptorBufferInfo outInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
+    const VkDescriptorBufferInfo depthInfo{entityDepthBuffer.buffer, 0, entityDepthBuffer.size};
+    const VkDescriptorBufferInfo srcInfo{smaaSrcBuffer.buffer, 0, smaaSrcBuffer.size};
+    const VkDescriptorBufferInfo edgeInfo{smaaEdgeBuffer.buffer, 0, smaaEdgeBuffer.size};
+    const VkDescriptorBufferInfo wgtInfo{smaaWeightBuffer.buffer, 0, smaaWeightBuffer.size};
+    const VkWriteDescriptorSet writes[5] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, smaaSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, smaaSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &depthInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, smaaSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &srcInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, smaaSet, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &edgeInfo, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, smaaSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &wgtInfo, nullptr},
+    };
+    vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
     return true;
   }
 
@@ -2832,6 +2949,7 @@ bool runHeadlessRaymarchSnapshots(
   const bool enableEntityPass =
       !cfg.pathTrace && ctx.hasGraphicsAndDynRendering && entityScene != nullptr && !entityScene->empty();
   const bool enableAdaptiveAa = !cfg.pathTrace && cfg.adaptiveAa;
+  const bool enableSmaa = !cfg.pathTrace && cfg.smaa;
 
   // Allocate only a single row-band buffer and stream directly to PNG
   uint32_t maxBandRows = 1080u;
@@ -2857,10 +2975,16 @@ bool runHeadlessRaymarchSnapshots(
     // Prevent Windows 2s TDR timeout on heavy 64-spp (8x8) dispatches at 4K+
     maxBandRows = std::min(maxBandRows, 180u);
   }
+  if (enableSmaa) {
+    // Keep SMAA band buffers (24 B/px + 16 B/px depth) <= ~120 MB VRAM even at 16K/32K
+    const VkDeviceSize bytesPerRow = VkDeviceSize(cfg.width) * 40ull;
+    const uint32_t capByVram = static_cast<uint32_t>(std::max<VkDeviceSize>(64ull, (120ull * 1024ull * 1024ull) / std::max<VkDeviceSize>(1ull, bytesPerRow)));
+    maxBandRows = std::min(maxBandRows, std::clamp(capByVram, 64u, 1080u));
+  }
   const uint32_t bandCapacityRows = std::min<uint32_t>(cfg.height, maxBandRows);
   const VkDeviceSize maxBandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 4ull;
   const VkDeviceSize entityDepthBytes =
-      (enableEntityPass || enableAdaptiveAa) ? (VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 16ull) : 64ull;
+      (enableEntityPass || enableAdaptiveAa || enableSmaa) ? (VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 16ull) : 64ull;
   const VkDeviceSize adaptAccumBytes =
       enableAdaptiveAa ? (VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 16ull) : 64ull;
   const VkDeviceSize adaptQueueBytes =
@@ -2903,6 +3027,14 @@ bool runHeadlessRaymarchSnapshots(
                           VMA_MEMORY_USAGE_AUTO,
                           VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
                           ctx.adaptStatsReadback, outError)) {
+      return false;
+    }
+  }
+  if (enableSmaa) {
+    const VkDeviceSize smaaPx = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows);
+    if (!ctx.createBuffer(smaaPx * 4ull, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.smaaSrcBuffer, outError) ||
+        !ctx.createBuffer(smaaPx * 4ull, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.smaaEdgeBuffer, outError) ||
+        !ctx.createBuffer(smaaPx * 16ull, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.smaaWeightBuffer, outError)) {
       return false;
     }
   }
@@ -2955,6 +3087,11 @@ bool runHeadlessRaymarchSnapshots(
     }
     if (enableAdaptiveAa) {
       if (!ctx.createAdaptiveClassifyPipeline(cfg.shaderDir, outError)) {
+        return false;
+      }
+    }
+    if (enableSmaa) {
+      if (!ctx.createSmaaPipeline(cfg.shaderDir, outError)) {
         return false;
       }
     }
@@ -3433,7 +3570,7 @@ bool runHeadlessRaymarchSnapshots(
               rmWorld.minSecX, rmWorld.minSecY, rmWorld.minSecZ,
               rmWorld.dimSecX, rmWorld.dimSecY, rmWorld.dimSecZ,
               1024u,
-              viewFlags | (enableEntityPass ? 16u : 0u),
+              viewFlags | ((enableEntityPass || enableSmaa) ? 16u : 0u),
               cfg.width,
               cfg.height,
               clampedSsaa,
@@ -3443,6 +3580,45 @@ bool runHeadlessRaymarchSnapshots(
           vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipelineLayout, 0, 1, &ctx.descSet, 0, nullptr);
           vkCmdPushConstants(ctx.cmd, ctx.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
           vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx.queryPool, 0);
+          vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+        }
+
+        if (enableSmaa) {
+          // 3-pass Depth+Color guided analytical SMAA on DDA outPixelBuffer (before 8x MSAA entity overlay!)
+          cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+          cmdBufferBarrier(ctx.cmd, ctx.entityDepthBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+
+          vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.smaaPipeline);
+          vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.smaaPipelineLayout, 0, 1, &ctx.smaaSet, 0, nullptr);
+
+          const SmaaPC spc0{cfg.width, bandRows, 0u, 0.08f};
+          vkCmdPushConstants(ctx.cmd, ctx.smaaPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc0), &spc0);
+          vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+
+          cmdBufferBarrier(ctx.cmd, ctx.smaaSrcBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+          cmdBufferBarrier(ctx.cmd, ctx.smaaEdgeBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+
+          const SmaaPC spc1{cfg.width, bandRows, 1u, 0.08f};
+          vkCmdPushConstants(ctx.cmd, ctx.smaaPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc1), &spc1);
+          vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
+
+          cmdBufferBarrier(ctx.cmd, ctx.smaaWeightBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+          cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+
+          const SmaaPC spc2{cfg.width, bandRows, 2u, 0.08f};
+          vkCmdPushConstants(ctx.cmd, ctx.smaaPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc2), &spc2);
           vkCmdDispatch(ctx.cmd, groupsX, bandGroupsY, 1u);
         }
 

@@ -1,0 +1,230 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 0) buffer OutPixelBuf {
+    uint outRgba[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer OutDepthBuf {
+    vec4 outDepthTrans[]; // x = Reverse-Z opaqueNdcZ
+};
+
+layout(std430, set = 0, binding = 2) buffer SmaaSrcBuf {
+    uint smaaSrc[];
+};
+
+layout(std430, set = 0, binding = 3) buffer SmaaEdgeBuf {
+    uint smaaEdges[]; // bit 0 = top edge (between y and y-1), bit 1 = left edge (between x and x-1)
+};
+
+layout(std430, set = 0, binding = 4) buffer SmaaWeightBuf {
+    vec4 smaaWeights[]; // x = blend top (y-1), y = blend bottom (y+1), z = blend left (x-1), w = blend right (x+1)
+};
+
+layout(push_constant) uniform SmaaPC {
+    uint width;
+    uint bandRows;
+    uint mode;       // 0 = edge detect, 1 = analytical area weights, 2 = linear-space blend
+    float threshold; // color edge threshold (default 0.08)
+} pc;
+
+const int kMaxSearch = 24;
+
+vec3 srgbToLinear(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+vec3 linearToSrgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+float maxChannelDiff(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return max(d.r, max(d.g, d.b));
+}
+
+bool isDepthEdge(float d0, float d1) {
+    if ((d0 == 0.0) != (d1 == 0.0)) return true;
+    return abs(d0 - d1) > max(d0, d1) * 0.025;
+}
+
+uint loadEdge(int x, int y) {
+    if (x < 0 || y < 0 || x >= int(pc.width) || y >= int(pc.bandRows)) return 0u;
+    return smaaEdges[uint(y) * pc.width + uint(x)];
+}
+
+// Exact analytical trapezoid/triangle coverage of a straight diagonal segment connecting
+// signed heights hL -> hR in {-0.5, 0.0, +0.5} across [0, L] over pixel span [p, p+1].
+// Returns vec2(areaNegSide, areaPosSide):
+//   areaNegSide = area with y < 0 (blended into the pixel on the negative side of the edge)
+//   areaPosSide = area with y > 0 (blended into the pixel on the positive side of the edge)
+vec2 evalEdgeArea(float hL, float hR, float p, float L) {
+    // Reject flat lines (hL==0 && hR==0) and U-shapes (hL*hR > 0) to keep 1-block Minecraft battlements crisp!
+    if ((hL == 0.0 && hR == 0.0) || (hL * hR > 0.0)) {
+        return vec2(0.0);
+    }
+    float y0 = mix(hL, hR, p / L);
+    float y1 = mix(hL, hR, (p + 1.0) / L);
+
+    float areaNeg = 0.0;
+    float areaPos = 0.0;
+    if (y0 <= 0.0 && y1 <= 0.0) {
+        areaNeg = -0.5 * (y0 + y1);
+    } else if (y0 >= 0.0 && y1 >= 0.0) {
+        areaPos = 0.5 * (y0 + y1);
+    } else if (y0 < 0.0 && y1 > 0.0) {
+        float xc = -y0 / (y1 - y0);
+        areaNeg = 0.5 * (-y0) * xc;
+        areaPos = 0.5 * y1 * (1.0 - xc);
+    } else {
+        float xc = y0 / (y0 - y1);
+        areaPos = 0.5 * y0 * xc;
+        areaNeg = 0.5 * (-y1) * (1.0 - xc);
+    }
+    return clamp(vec2(areaNeg, areaPos), vec2(0.0), vec2(0.5));
+}
+
+// Evaluate horizontal edge lying on the TOP boundary of row `ey` at column `ex`:
+//   returns vec2(areaInRow_ey, areaInRow_eyMinus1)
+vec2 evalHorizontalEdge(int ex, int ey) {
+    if ((loadEdge(ex, ey) & 1u) == 0u) return vec2(0.0);
+
+    int dL = 0;
+    while (dL < kMaxSearch && (loadEdge(ex - dL - 1, ey) & 1u) != 0u) {
+        ++dL;
+    }
+    int dR = 0;
+    while (dR < kMaxSearch && (loadEdge(ex + dR + 1, ey) & 1u) != 0u) {
+        ++dR;
+    }
+
+    int xL = ex - dL;
+    int xR = ex + dR;
+    bool eL_up = (loadEdge(xL, ey - 1) & 2u) != 0u;
+    bool eL_dn = (loadEdge(xL, ey)     & 2u) != 0u;
+    bool eR_up = (loadEdge(xR + 1, ey - 1) & 2u) != 0u;
+    bool eR_dn = (loadEdge(xR + 1, ey)     & 2u) != 0u;
+
+    float hL = (eL_up ? 0.5 : 0.0) - (eL_dn ? 0.5 : 0.0);
+    float hR = (eR_up ? 0.5 : 0.0) - (eR_dn ? 0.5 : 0.0);
+    return evalEdgeArea(hL, hR, float(dL), float(dL + dR + 1));
+}
+
+// Evaluate vertical edge lying on the LEFT boundary of column `ex` at row `ey`:
+//   returns vec2(areaInCol_ex, areaInCol_exMinus1)
+vec2 evalVerticalEdge(int ex, int ey) {
+    if ((loadEdge(ex, ey) & 2u) == 0u) return vec2(0.0);
+
+    int dU = 0;
+    while (dU < kMaxSearch && (loadEdge(ex, ey - dU - 1) & 2u) != 0u) {
+        ++dU;
+    }
+    int dD = 0;
+    while (dD < kMaxSearch && (loadEdge(ex, ey + dD + 1) & 2u) != 0u) {
+        ++dD;
+    }
+
+    int yU = ey - dU;
+    int yD = ey + dD;
+    bool eU_left  = (loadEdge(ex - 1, yU) & 1u) != 0u;
+    bool eU_right = (loadEdge(ex,     yU) & 1u) != 0u;
+    bool eD_left  = (loadEdge(ex - 1, yD + 1) & 1u) != 0u;
+    bool eD_right = (loadEdge(ex,     yD + 1) & 1u) != 0u;
+
+    float hU = (eU_left ? 0.5 : 0.0) - (eU_right ? 0.5 : 0.0);
+    float hD = (eD_left ? 0.5 : 0.0) - (eD_right ? 0.5 : 0.0);
+    return evalEdgeArea(hU, hD, float(dU), float(dU + dD + 1));
+}
+
+void main() {
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y;
+    if (px >= pc.width || py >= pc.bandRows) {
+        return;
+    }
+    uint idx = py * pc.width + px;
+
+    // Pass 0: Color + Depth Edge Detection (with local contrast adaptation) + snapshot copy to smaaSrc
+    if (pc.mode == 0u) {
+        uint raw0 = outRgba[idx];
+        smaaSrc[idx] = raw0;
+        vec3 c0 = unpackUnorm4x8(raw0).rgb;
+        float d0 = outDepthTrans[idx].x;
+
+        uint idxL = py * pc.width + ((px > 0u) ? (px - 1u) : 0u);
+        uint idxR = py * pc.width + min(px + 1u, pc.width - 1u);
+        uint idxT = ((py > 0u) ? (py - 1u) : 0u) * pc.width + px;
+        uint idxB = min(py + 1u, pc.bandRows - 1u) * pc.width + px;
+
+        vec3 cL = unpackUnorm4x8(outRgba[idxL]).rgb;
+        vec3 cR = unpackUnorm4x8(outRgba[idxR]).rgb;
+        vec3 cT = unpackUnorm4x8(outRgba[idxT]).rgb;
+        vec3 cB = unpackUnorm4x8(outRgba[idxB]).rgb;
+
+        float deltaL = (px > 0u) ? maxChannelDiff(c0, cL) : 0.0;
+        float deltaT = (py > 0u) ? maxChannelDiff(c0, cT) : 0.0;
+        float deltaR = maxChannelDiff(c0, cR);
+        float deltaB = maxChannelDiff(c0, cB);
+
+        float maxDelta = max(max(deltaL, deltaT), max(deltaR, deltaB));
+        float adaptThresh = max(pc.threshold, 0.5 * maxDelta);
+
+        bool depL = (px > 0u) && isDepthEdge(d0, outDepthTrans[idxL].x);
+        bool depT = (py > 0u) && isDepthEdge(d0, outDepthTrans[idxT].x);
+
+        bool edgeT = (deltaT >= adaptThresh) || (depT && deltaT >= 0.015);
+        bool edgeL = (deltaL >= adaptThresh) || (depL && deltaL >= 0.015);
+
+        smaaEdges[idx] = (edgeT ? 1u : 0u) | (edgeL ? 2u : 0u);
+        return;
+    }
+
+    // Pass 1: Analytical Crossing-Edge Pattern & Area Coverage Weights (race-free per-pixel evaluation)
+    if (pc.mode == 1u) {
+        int ix = int(px);
+        int iy = int(py);
+        vec4 w = vec4(0.0);
+        // .x = blend with TOP (py-1) from our own top edge
+        w.x = evalHorizontalEdge(ix, iy).x;
+        // .y = blend with BOTTOM (py+1) from bottom neighbor's top edge
+        w.y = evalHorizontalEdge(ix, iy + 1).y;
+        // .z = blend with LEFT (px-1) from our own left edge
+        w.z = evalVerticalEdge(ix, iy).x;
+        // .w = blend with RIGHT (px+1) from right neighbor's left edge
+        w.w = evalVerticalEdge(ix + 1, iy).y;
+        smaaWeights[idx] = w;
+        return;
+    }
+
+    // Pass 2: Linear-Space Dominant-Axis Neighborhood Blending (non-edge pixels 100% untouched!)
+    vec4 w = smaaWeights[idx];
+    float sumV = w.x + w.y; // vertical blending (top/bottom)
+    float sumH = w.z + w.w; // horizontal blending (left/right)
+    if (max(sumV, sumH) < 1e-4) {
+        outRgba[idx] = smaaSrc[idx];
+        return;
+    }
+
+    vec3 c0 = srgbToLinear(unpackUnorm4x8(smaaSrc[idx]).rgb);
+    vec3 blended;
+    if (sumV >= sumH) {
+        vec3 cT = srgbToLinear(unpackUnorm4x8(smaaSrc[((py > 0u) ? (py - 1u) : 0u) * pc.width + px]).rgb);
+        vec3 cB = srgbToLinear(unpackUnorm4x8(smaaSrc[min(py + 1u, pc.bandRows - 1u) * pc.width + px]).rgb);
+        float wT = w.x;
+        float wB = w.y;
+        float w0 = max(0.0, 1.0 - wT - wB);
+        blended = (c0 * w0 + cT * wT + cB * wB) / max(w0 + wT + wB, 1e-6);
+    } else {
+        vec3 cL = srgbToLinear(unpackUnorm4x8(smaaSrc[py * pc.width + ((px > 0u) ? (px - 1u) : 0u)]).rgb);
+        vec3 cR = srgbToLinear(unpackUnorm4x8(smaaSrc[py * pc.width + min(px + 1u, pc.width - 1u)]).rgb);
+        float wL = w.z;
+        float wR = w.w;
+        float w0 = max(0.0, 1.0 - wL - wR);
+        blended = (c0 * w0 + cL * wL + cR * wR) / max(w0 + wL + wR, 1e-6);
+    }
+
+    outRgba[idx] = packUnorm4x8(vec4(clamp(linearToSrgb(blended), 0.0, 1.0), 1.0));
+}
