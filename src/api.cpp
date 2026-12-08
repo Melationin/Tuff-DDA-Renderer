@@ -798,7 +798,8 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
   HeadlessSnapshotConfig snapCfg{};
   snapCfg.width = snapW;
   snapCfg.height = snapH;
-  snapCfg.ssaa = (opts.ssaa >= 8u) ? 8u : ((opts.ssaa >= 4u) ? 4u : ((opts.ssaa == 2u) ? 2u : 1u));
+  snapCfg.ssaa = (opts.ssaa >= 16u) ? 16u
+                 : ((opts.ssaa >= 8u) ? 8u : ((opts.ssaa >= 4u) ? 4u : ((opts.ssaa == 2u) ? 2u : 1u)));
   snapCfg.adaptiveAa = opts.adaptiveAa;
   snapCfg.timeOfDay = opts.timeOfDay;
   snapCfg.enableSunShadow = opts.sunShadow;
