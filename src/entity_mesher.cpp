@@ -954,6 +954,8 @@ uint32_t buildFallbackBoxTpl(TemplateLibrary& lib) {
   });
 }
 
+#include "entity_models_ext.hpp"
+
 // Extract armor material name from item id e.g. "minecraft:netherite_boots" -> "netherite"
 bool parseArmorItem(const std::string& itemId, std::string& outMaterial, uint32_t& outTint) {
   if (itemId.empty()) return false;
@@ -1390,6 +1392,10 @@ void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, Mo
       baker.internBlockState("minecraft:hopper", {});
     } else if (shortId == "furnace_minecart") {
       baker.internBlockState("minecraft:furnace", {});
+    } else if (shortId == "command_block_minecart") {
+      baker.internBlockState("minecraft:command_block", {});
+    } else if (shortId == "spawner_minecart") {
+      baker.internBlockState("minecraft:spawner", {});
     }
     for (const auto& h : e.handItems) {
       tryInternItemBlock(h);
@@ -1542,6 +1548,7 @@ EntityRenderScene buildEntityRenderScene(
   const uint16_t birchSid = baker.internBlockState("minecraft:birch_planks", {});
   const uint32_t birchTexLayer =
       (birchSid != 0u && birchSid < assets.blockInfos.size()) ? (assets.blockInfos[birchSid].faceTex[0] & 0xFFFu) : 0u;
+  uint32_t fallbackCount = 0u;
 
   for (const auto& e : entities) {
     const std::string shortId = stripNamespace(e.id);
@@ -1795,7 +1802,8 @@ EntityRenderScene buildEntityRenderScene(
     }
 
     if (shortId == "minecart" || shortId == "chest_minecart" || shortId == "hopper_minecart" ||
-        shortId == "tnt_minecart" || shortId == "furnace_minecart") {
+        shortId == "tnt_minecart" || shortId == "furnace_minecart" ||
+        shortId == "command_block_minecart" || shortId == "spawner_minecart") {
       const TexSlice tex = atlas.loadFirstAvailable({
           "assets/minecraft/textures/entity/minecart/minecart.png",
           "assets/minecraft/textures/entity/minecart.png"}, 120, 120, 125);
@@ -1805,6 +1813,8 @@ EntityRenderScene buildEntityRenderScene(
       else if (shortId == "hopper_minecart") cargo = "minecraft:hopper";
       else if (shortId == "tnt_minecart") cargo = "minecraft:tnt";
       else if (shortId == "furnace_minecart") cargo = "minecraft:furnace";
+      else if (shortId == "command_block_minecart") cargo = "minecraft:command_block";
+      else if (shortId == "spawner_minecart") cargo = "minecraft:spawner";
       if (!cargo.empty()) {
         const glm::mat4 cm = mobMat * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.58f, 0.0f));
         emitItemAt(cargo, cm, 0.75f, 0u);
@@ -1879,7 +1889,336 @@ EntityRenderScene buildEntityRenderScene(
       continue;
     }
 
-    // Generic fallback for any remaining entity IDs (visible tinted box so nothing silently vanishes)
+    // ---- Extended Vanilla MC 1.20.1 / 26.x Entities (zero fallback boxes!) ----
+    if (shortId == "marker" || shortId == "interaction" || shortId == "area_effect_cloud" || shortId == "text_display") {
+      // Invisible utility/particle/text-only markers (text_display without text has no solid body)
+      continue;
+    }
+
+    if (shortId == "chicken") {
+      const TexSlice tex = atlas.loadFirstAvailable({
+          "assets/minecraft/textures/entity/chicken/chicken_temperate.png",
+          "assets/minecraft/textures/entity/chicken.png"}, 235, 235, 235);
+      emitEntityInst(buildChickenTpl(lib), e.isBaby ? (mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.55f))) : mobMat, tex);
+      continue;
+    }
+    if (shortId == "horse" || shortId == "donkey" || shortId == "mule" ||
+        shortId == "skeleton_horse" || shortId == "zombie_horse") {
+      std::vector<std::string> cands;
+      if (shortId == "donkey") cands = {"assets/minecraft/textures/entity/horse/donkey.png"};
+      else if (shortId == "mule") cands = {"assets/minecraft/textures/entity/horse/mule.png"};
+      else if (shortId == "skeleton_horse") cands = {"assets/minecraft/textures/entity/horse/horse_skeleton.png"};
+      else if (shortId == "zombie_horse") cands = {"assets/minecraft/textures/entity/horse/horse_zombie.png"};
+      else cands = {"assets/minecraft/textures/entity/horse/horse_brown.png", "assets/minecraft/textures/entity/horse/horse_chestnut.png"};
+      const TexSlice tex = atlas.loadFirstAvailable(cands, 150, 105, 65);
+      const float sc = (shortId == "donkey") ? 0.87f : ((shortId == "mule") ? 0.92f : 1.0f);
+      const glm::mat4 hm = mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(e.isBaby ? sc * 0.55f : sc));
+      emitEntityInst(buildHorseTpl(lib, shortId == "donkey" || shortId == "mule"), hm, tex);
+      continue;
+    }
+    if (shortId == "cat" || shortId == "ocelot") {
+      const TexSlice tex = atlas.loadFirstAvailable({
+          shortId == "ocelot" ? "assets/minecraft/textures/entity/cat/ocelot.png"
+                              : "assets/minecraft/textures/entity/cat/cat_tabby.png",
+          "assets/minecraft/textures/entity/cat/cat_british_shorthair.png",
+          "assets/minecraft/textures/entity/cat/cat_black.png"}, 215, 175, 110);
+      const float sc = (shortId == "cat") ? 0.8f : 1.0f;
+      emitEntityInst(buildCatTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(e.isBaby ? sc * 0.55f : sc)), tex);
+      continue;
+    }
+    if (shortId == "spider" || shortId == "cave_spider") {
+      const bool isCave = (shortId == "cave_spider");
+      const TexSlice tex = atlas.loadFromJar(
+          isCave ? "assets/minecraft/textures/entity/spider/cave_spider.png"
+                 : "assets/minecraft/textures/entity/spider/spider.png", 55, 50, 60);
+      const float sc = isCave ? 0.7f : 1.0f;
+      emitEntityInst(buildSpiderTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(sc)), tex);
+      continue;
+    }
+    if (shortId == "enderman") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/enderman/enderman.png", 25, 22, 30);
+      emitEntityInst(buildEndermanTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "iron_golem") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/iron_golem/iron_golem.png", 210, 205, 195);
+      emitEntityInst(buildIronGolemTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "snow_golem") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/snow_golem/snow_golem.png", 240, 248, 255);
+      emitEntityInst(buildSnowGolemTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "witch") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/witch/witch.png", 85, 55, 105);
+      emitEntityInst(buildWitchTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "player") {
+      const TexSlice tex = atlas.loadFirstAvailable({
+          "assets/minecraft/textures/entity/player/wide/steve.png",
+          "assets/minecraft/textures/entity/player/slim/alex.png"}, 180, 145, 115);
+      emitEntityInst(buildBipedTpl(lib, false, false, false), mobMat, tex, 0xFFFFFFFFu, 2u);
+      emitEquippedArmor(e, mobMat);
+      emitHandItem(e.handItems[0], mobMat, true, false);
+      continue;
+    }
+    if (shortId == "giant") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/zombie/zombie.png", 95, 145, 85);
+      emitEntityInst(buildBipedTpl(lib, true, false, false), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(6.0f)), tex, 0xFFFFFFFFu, 2u);
+      continue;
+    }
+    if (shortId == "bee") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/bee/bee.png", 235, 190, 50);
+      emitEntityInst(buildBeeTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.7f)), tex, 0xFFFFFFFFu, 2u);
+      continue;
+    }
+    if (shortId == "bat") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/bat/bat.png", 75, 65, 60);
+      emitEntityInst(buildBatTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.55f)), tex, 0xFFFFFFFFu, 2u);
+      continue;
+    }
+    if (shortId == "parrot") {
+      const TexSlice tex = atlas.loadFirstAvailable({
+          "assets/minecraft/textures/entity/parrot/parrot_red_blue.png",
+          "assets/minecraft/textures/entity/parrot/parrot_blue.png"}, 60, 120, 220);
+      emitEntityInst(buildParrotTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "rabbit") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/rabbit/rabbit_brown.png", 165, 130, 95);
+      emitEntityInst(buildRabbitTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.6f)), tex);
+      continue;
+    }
+    if (shortId == "polar_bear") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/bear/polarbear.png", 242, 244, 248);
+      emitEntityInst(buildPolarBearTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(1.2f)), tex);
+      continue;
+    }
+    if (shortId == "turtle") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/turtle/turtle.png", 85, 155, 85);
+      emitEntityInst(buildTurtleTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "dolphin") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/dolphin/dolphin.png", 175, 195, 215);
+      emitEntityInst(buildDolphinTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "squid" || shortId == "glow_squid") {
+      const bool isGlow = (shortId == "glow_squid");
+      const TexSlice tex = atlas.loadFromJar(
+          isGlow ? "assets/minecraft/textures/entity/squid/glow_squid.png"
+                 : "assets/minecraft/textures/entity/squid/squid.png", 60, 85, 120);
+      emitEntityInst(buildSquidTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.65f)), tex, 0xFFFFFFFFu, isGlow ? 1u : 0u);
+      continue;
+    }
+    if (shortId == "cod") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/fish/cod.png", 180, 155, 120);
+      emitEntityInst(buildFishTpl(lib, "cod", {2, 4, 7}, {0, 0}, {0.2f, 4, 4}, {22, 3}, 32, 32), mobMat, tex);
+      continue;
+    }
+    if (shortId == "salmon") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/fish/salmon.png", 185, 85, 75);
+      emitEntityInst(buildFishTpl(lib, "salmon", {2, 5, 12}, {0, 0}, {0.2f, 5, 5}, {20, 10}, 32, 32), mobMat, tex);
+      continue;
+    }
+    if (shortId == "tropical_fish") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/fish/tropical_a.png", 235, 155, 65);
+      emitEntityInst(buildFishTpl(lib, "tropical_fish", {2, 3, 6}, {0, 0}, {0.2f, 3, 4}, {22, -6}, 32, 32), mobMat, tex);
+      continue;
+    }
+    if (shortId == "pufferfish") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/fish/pufferfish.png", 235, 195, 80);
+      emitEntityInst(buildFishTpl(lib, "pufferfish", {8, 8, 8}, {0, 0}, {0.2f, 4, 3}, {15, 0}, 32, 32), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.75f)), tex);
+      continue;
+    }
+    if (shortId == "tadpole") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/tadpole/tadpole.png", 85, 70, 55);
+      emitEntityInst(buildFishTpl(lib, "tadpole", {3, 2, 3}, {0, 0}, {0.2f, 2, 7}, {0, 0}, 16, 16), mobMat, tex);
+      continue;
+    }
+    if (shortId == "axolotl") {
+      const TexSlice tex = atlas.loadFirstAvailable({
+          "assets/minecraft/textures/entity/axolotl/axolotl_lucy.png",
+          "assets/minecraft/textures/entity/axolotl/axolotl_gold.png",
+          "assets/minecraft/textures/entity/axolotl/axolotl_cyan.png"}, 245, 175, 200);
+      emitEntityInst(buildAxolotlTpl(lib), mobMat, tex, 0xFFFFFFFFu, 2u);
+      continue;
+    }
+    if (shortId == "frog") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/frog/frog_temperate.png", 195, 130, 55);
+      emitEntityInst(buildFrogTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "camel") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/camel/camel.png", 215, 175, 105);
+      emitEntityInst(buildCamelTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "sniffer") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/sniffer/sniffer.png", 155, 65, 55);
+      emitEntityInst(buildSnifferTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "strider") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/strider/strider.png", 175, 75, 85);
+      emitEntityInst(buildStriderTpl(lib), mobMat, tex, 0xFFFFFFFFu, 2u);
+      continue;
+    }
+    if (shortId == "hoglin" || shortId == "zoglin") {
+      const TexSlice tex = atlas.loadFromJar(
+          shortId == "zoglin" ? "assets/minecraft/textures/entity/hoglin/zoglin.png"
+                              : "assets/minecraft/textures/entity/hoglin/hoglin.png", 175, 110, 95);
+      emitEntityInst(buildHoglinTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "ravager") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/illager/ravager.png", 110, 110, 115);
+      emitEntityInst(buildRavagerTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "blaze") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/blaze/blaze.png", 245, 180, 45);
+      emitEntityInst(buildBlazeTpl(lib), mobMat, tex, 0xFFFFFFFFu, 1u);
+      continue;
+    }
+    if (shortId == "ghast") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/ghast/ghast.png", 240, 240, 245);
+      emitEntityInst(buildGhastTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(4.0f)), tex);
+      continue;
+    }
+    if (shortId == "shulker") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/shulker/shulker.png", 145, 95, 145);
+      emitEntityInst(buildShulkerTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "silverfish" || shortId == "endermite") {
+      const bool isEm = (shortId == "endermite");
+      const TexSlice tex = atlas.loadFromJar(
+          isEm ? "assets/minecraft/textures/entity/endermite/endermite.png"
+               : "assets/minecraft/textures/entity/silverfish/silverfish.png", 120, 120, 125);
+      emitEntityInst(buildSilverfishTpl(lib, isEm), mobMat, tex);
+      continue;
+    }
+    if (shortId == "phantom") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/phantom/phantom.png", 75, 90, 145);
+      emitEntityInst(buildPhantomTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "allay" || shortId == "vex") {
+      const bool isAllay = (shortId == "allay");
+      const TexSlice tex = atlas.loadFromJar(
+          isAllay ? "assets/minecraft/textures/entity/allay/allay.png"
+                  : "assets/minecraft/textures/entity/illager/vex.png", 105, 225, 245);
+      emitEntityInst(buildAllayVexTpl(lib), mobMat, tex, 0xFFFFFFFFu, (isAllay ? 1u : 0u) | 2u);
+      continue;
+    }
+    if (shortId == "warden") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/warden/warden.png", 25, 65, 75);
+      emitEntityInst(buildWardenTpl(lib), mobMat, tex, 0xFFFFFFFFu, 2u);
+      continue;
+    }
+    if (shortId == "wither") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/wither/wither.png", 45, 45, 50);
+      emitEntityInst(buildWitherTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(2.0f)), tex);
+      continue;
+    }
+    if (shortId == "ender_dragon") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/enderdragon/dragon.png", 35, 30, 42);
+      emitEntityInst(buildEnderDragonTpl(lib), mobMat, tex, 0xFFFFFFFFu, 2u);
+      continue;
+    }
+    if (shortId == "end_crystal") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/end_crystal/end_crystal.png", 230, 80, 230);
+      emitEntityInst(buildEndCrystalTpl(lib), mobMat, tex, 0xFFFFFFFFu, 1u | 2u);
+      continue;
+    }
+    if (shortId == "painting") {
+      const std::string pName = e.variantStr.empty() ? "kebab" : stripNamespace(e.variantStr);
+      const TexSlice tex = atlas.loadFirstAvailable({
+          "assets/minecraft/textures/painting/" + pName + ".png",
+          "assets/minecraft/textures/painting/kebab.png",
+          "assets/minecraft/textures/painting/alban.png"}, 160, 120, 85);
+      const glm::mat4 pm = baseTrans * itemFrameFacingMatrix(e.facing >= 0 ? e.facing : 3);
+      emitEntityInst(buildPaintingTpl(lib), pm, tex);
+      continue;
+    }
+    if (shortId == "leash_knot") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/lead_knot/lead_knot.png", 145, 110, 70);
+      emitEntityInst(buildSmallCubeTpl(lib, "leash_knot", 0.19f, 0.45f), mobMat, tex);
+      continue;
+    }
+    if (shortId == "evoker_fangs") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/illager/evoker_fangs.png", 105, 100, 110);
+      emitEntityInst(buildEvokerFangsTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "arrow" || shortId == "spectral_arrow") {
+      const TexSlice tex = atlas.loadFromJar(
+          shortId == "spectral_arrow" ? "assets/minecraft/textures/entity/projectiles/arrow_spectral.png"
+                                      : "assets/minecraft/textures/entity/projectiles/arrow.png", 220, 200, 140);
+      emitEntityInst(buildArrowTpl(lib), mobMat, tex, 0xFFFFFFFFu, 2u);
+      continue;
+    }
+    if (shortId == "trident") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/trident/trident.png", 80, 195, 185);
+      emitEntityInst(buildTridentTpl(lib), mobMat, tex);
+      continue;
+    }
+    if (shortId == "fishing_bobber") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/fishing/fishing_hook.png", 215, 65, 65);
+      emitEntityInst(buildSmallCubeTpl(lib, "bobber", 0.12f, 0.24f), mobMat, tex);
+      continue;
+    }
+    if (shortId == "experience_orb") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/experience/experience_orb.png", 140, 245, 65);
+      emitEntityInst(buildSmallCubeTpl(lib, "xp_orb", 0.16f, 0.32f), mobMat, tex, packRgba8(150, 255, 70), 1u);
+      continue;
+    }
+    if (shortId == "shulker_bullet") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/shulker/spark.png", 240, 235, 255);
+      emitEntityInst(buildSmallCubeTpl(lib, "shulker_bullet", 0.18f, 0.36f), mobMat, tex, 0xFFFFFFFFu, 1u);
+      continue;
+    }
+    if (shortId == "wither_skull") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/wither/wither.png", 50, 50, 55);
+      emitEntityInst(buildSmallCubeTpl(lib, "wither_skull", 0.2f, 0.4f), mobMat, tex);
+      continue;
+    }
+    if (shortId == "llama_spit") {
+      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/llama/llama_spit.png", 240, 240, 235);
+      emitEntityInst(buildSmallCubeTpl(lib, "llama_spit", 0.15f, 0.3f), mobMat, tex);
+      continue;
+    }
+    if (shortId == "lightning_bolt") {
+      const TexSlice tex = atlas.loadFromJar("__white__", 220, 240, 255);
+      emitEntityInst(buildLightningBoltTpl(lib), mobMat, tex, packRgba8(210, 238, 255), 1u);
+      continue;
+    }
+    // Item-sprite projectiles (render as crisp 3D-extruded 16x16 sprites!)
+    if (shortId == "snowball" || shortId == "egg" || shortId == "ender_pearl" ||
+        shortId == "eye_of_ender" || shortId == "experience_bottle" ||
+        shortId == "potion" || shortId == "splash_potion" ||
+        shortId == "fireball" || shortId == "small_fireball" ||
+        shortId == "dragon_fireball" || shortId == "firework_rocket") {
+      std::string itemName = "minecraft:" + shortId;
+      if (shortId == "eye_of_ender") itemName = "minecraft:ender_eye";
+      else if (shortId == "fireball" || shortId == "small_fireball") itemName = "minecraft:fire_charge";
+      else if (shortId == "potion") itemName = "minecraft:splash_potion";
+      const uint32_t emiss = (shortId == "fireball" || shortId == "small_fireball" || shortId == "dragon_fireball") ? 1u : 0u;
+      if (shortId == "dragon_fireball") {
+        const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/enderdragon/dragon_fireball.png", 200, 60, 220);
+        emitEntityInst(buildSmallCubeTpl(lib, "dragon_fireball", 0.3f, 0.6f), mobMat, tex, 0xFFFFFFFFu, 1u);
+      } else {
+        emitItemAt(itemName, mobMat * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.25f, 0.0f)), 0.45f, emiss);
+      }
+      continue;
+    }
+
+    // Generic fallback for any modded/unknown entity IDs
+    ++fallbackCount;
     const uint32_t h = static_cast<uint32_t>(std::hash<std::string>{}(shortId));
     const uint8_t cr = static_cast<uint8_t>(96u + (h & 0x7Fu));
     const uint8_t cg = static_cast<uint8_t>(96u + ((h >> 7u) & 0x7Fu));
@@ -2146,7 +2485,7 @@ EntityRenderScene buildEntityRenderScene(
   scene.texAtlas = atlas.finalize();
   scene.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-  std::printf("[EntityMesher] Parsed %u entities + %zu signs -> %zu GPU instances, 1 MDI draw call (%zu indirect batches, %zu templates, %u atlas layers, %zu verts, %zu indices, %.2f ms)\n",
+  std::printf("[EntityMesher] Parsed %u entities + %zu signs -> %zu GPU instances, 1 MDI draw call (%zu indirect batches, %zu templates, %u atlas layers, %zu verts, %zu indices, %u fallbacks, %.2f ms)\n",
               scene.parsedEntityCount,
               renderedSignBoardCount,
               scene.instances.size(),
@@ -2155,6 +2494,7 @@ EntityRenderScene buildEntityRenderScene(
               scene.texAtlas.layerCount,
               scene.vertices.size(),
               scene.indices.size(),
+              fallbackCount,
               scene.buildMs);
   return scene;
 }
