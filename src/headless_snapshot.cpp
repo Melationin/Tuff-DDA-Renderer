@@ -1,4 +1,5 @@
 #include "headless_snapshot.hpp"
+#include "embedded_shader_ids.hpp"
 #include "exr_writer.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -602,6 +603,54 @@ std::filesystem::path resolveShaderPathByName(const std::filesystem::path& shade
   return shaderDir.empty() ? (exeDir / "shaders" / fileName) : (shaderDir / fileName);
 }
 
+uint16_t lookupEmbeddedShaderId(const char* fileName) {
+  if (!fileName) return 0u;
+  if (std::strcmp(fileName, "raymarch_snapshot.comp.spv") == 0)  return TUFF_IDR_SPV_RAYMARCH_SNAPSHOT;
+  if (std::strcmp(fileName, "adaptive_classify.comp.spv") == 0)  return TUFF_IDR_SPV_ADAPTIVE_CLASSIFY;
+  if (std::strcmp(fileName, "smaa_post.comp.spv") == 0)          return TUFF_IDR_SPV_SMAA_POST;
+  if (std::strcmp(fileName, "pathtrace_snapshot.comp.spv") == 0) return TUFF_IDR_SPV_PATHTRACE_SNAPSHOT;
+  if (std::strcmp(fileName, "pathtrace_resolve.comp.spv") == 0)  return TUFF_IDR_SPV_PATHTRACE_RESOLVE;
+  if (std::strcmp(fileName, "entity_seed.vert.spv") == 0)        return TUFF_IDR_SPV_ENTITY_SEED_VERT;
+  if (std::strcmp(fileName, "entity_seed.frag.spv") == 0)        return TUFF_IDR_SPV_ENTITY_SEED_FRAG;
+  if (std::strcmp(fileName, "entity_instanced.vert.spv") == 0)   return TUFF_IDR_SPV_ENTITY_INST_VERT;
+  if (std::strcmp(fileName, "entity_instanced.frag.spv") == 0)   return TUFF_IDR_SPV_ENTITY_INST_FRAG;
+  return 0u;
+}
+
+bool loadEmbeddedSpirv(const char* fileName, std::vector<uint32_t>& outWords) {
+  const uint16_t resId = lookupEmbeddedShaderId(fileName);
+  if (resId == 0u) return false;
+  HRSRC hRes = FindResourceW(nullptr, MAKEINTRESOURCEW(resId), RT_RCDATA);
+  if (!hRes) return false;
+  const DWORD byteSize = SizeofResource(nullptr, hRes);
+  if (byteSize == 0u || (byteSize % 4u) != 0u) return false;
+  HGLOBAL hData = LoadResource(nullptr, hRes);
+  if (!hData) return false;
+  const void* ptr = LockResource(hData);
+  if (!ptr) return false;
+  outWords.resize(byteSize / 4u);
+  std::memcpy(outWords.data(), ptr, byteSize);
+  return true;
+}
+
+bool loadSpirvShader(const std::filesystem::path& shaderDir, const char* fileName,
+                     std::vector<uint32_t>& outWords, std::string& error) {
+  std::error_code ec;
+  // 1. Explicit developer shaderDir override takes precedence when present on disk
+  if (!shaderDir.empty()) {
+    const auto explicitPath = shaderDir / fileName;
+    if (std::filesystem::exists(explicitPath, ec)) {
+      return readSpirvWords(explicitPath, outWords, error);
+    }
+  }
+  // 2. Embedded RCDATA shader inside single-file tuff_dda_render.exe (zero disk I/O!)
+  if (loadEmbeddedSpirv(fileName, outWords)) {
+    return true;
+  }
+  // 3. Fallback to external shaders/ directory on disk
+  return readSpirvWords(resolveShaderPathByName(shaderDir, fileName), outWords, error);
+}
+
 std::filesystem::path resolveSnapshotShaderPath(const std::filesystem::path& shaderDir) {
   return resolveShaderPathByName(shaderDir, "raymarch_snapshot.comp.spv");
 }
@@ -1053,6 +1102,11 @@ struct HeadlessCtx {
   }
 
   bool initComputeDevice(std::string& outGpuName, std::string& error) {
+    if (!GetModuleHandleW(L"vulkan-1.dll") && !LoadLibraryW(L"vulkan-1.dll")) {
+      error = "vulkan-1.dll not found (install GPU driver or pass --cpu for pure CPU rendering).";
+      return false;
+    }
+
     VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     appInfo.pApplicationName = "TuffMC Headless Snapshot";
     appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
@@ -1540,9 +1594,8 @@ struct HeadlessCtx {
       return false;
     }
 
-    const std::filesystem::path spvPath = resolveSnapshotShaderPath(shaderDir);
     std::vector<uint32_t> code;
-    if (!readSpirvWords(spvPath, code, error)) {
+    if (!loadSpirvShader(shaderDir, "raymarch_snapshot.comp.spv", code, error)) {
       return false;
     }
 
@@ -1656,7 +1709,7 @@ struct HeadlessCtx {
     }
 
     std::vector<uint32_t> code;
-    if (!readSpirvWords(resolveShaderPathByName(shaderDir, "adaptive_classify.comp.spv"), code, error)) {
+    if (!loadSpirvShader(shaderDir, "adaptive_classify.comp.spv", code, error)) {
       return false;
     }
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -1746,7 +1799,7 @@ struct HeadlessCtx {
     }
 
     std::vector<uint32_t> code;
-    if (!readSpirvWords(resolveShaderPathByName(shaderDir, "smaa_post.comp.spv"), code, error)) {
+    if (!loadSpirvShader(shaderDir, "smaa_post.comp.spv", code, error)) {
       return false;
     }
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -2062,7 +2115,7 @@ struct HeadlessCtx {
     // 4. Create Descriptor Set Layouts, Pipeline Layouts, and Vulkan 1.3 Dynamic Rendering Pipelines
     auto loadShaderMod = [&](const char* spvName, VkShaderModule& outMod) -> bool {
       std::vector<uint32_t> words;
-      if (!readSpirvWords(resolveShaderPathByName(shaderDir, spvName), words, error)) return false;
+      if (!loadSpirvShader(shaderDir, spvName, words, error)) return false;
       VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
       smci.codeSize = words.size() * sizeof(uint32_t);
       smci.pCode = words.data();
@@ -2361,7 +2414,7 @@ struct HeadlessCtx {
     }
 
     std::vector<uint32_t> ptCode;
-    if (!readSpirvWords(resolveShaderPathByName(shaderDir, "pathtrace_snapshot.comp.spv"), ptCode, error)) {
+    if (!loadSpirvShader(shaderDir, "pathtrace_snapshot.comp.spv", ptCode, error)) {
       return false;
     }
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -2417,7 +2470,7 @@ struct HeadlessCtx {
     }
 
     std::vector<uint32_t> resCode;
-    if (!readSpirvWords(resolveShaderPathByName(shaderDir, "pathtrace_resolve.comp.spv"), resCode, error)) {
+    if (!loadSpirvShader(shaderDir, "pathtrace_resolve.comp.spv", resCode, error)) {
       return false;
     }
     VkShaderModuleCreateInfo rsmci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -2583,8 +2636,37 @@ struct OidnSession {
   uint32_t width = 0;
   uint32_t height = 0;
 
+  static bool ensureOidnLoaded(std::string& outError) {
+    if (GetModuleHandleW(L"OpenImageDenoise.dll")) {
+      return true;
+    }
+    const std::filesystem::path exeDir = resolveExeDir();
+    std::error_code ec;
+    for (const std::filesystem::path& dir : {exeDir, exeDir / L"oidn"}) {
+      const std::filesystem::path dllPath = dir / L"OpenImageDenoise.dll";
+      if (!std::filesystem::is_regular_file(dllPath, ec)) {
+        continue;
+      }
+      // SetDllDirectoryW ensures OpenImageDenoise_core.dll, tbb12.dll, and OIDN's dynamically loaded
+      // OpenImageDenoise_device_*.dll backends are all resolved from the same directory.
+      SetDllDirectoryW(dir.c_str());
+      if (LoadLibraryW(dllPath.c_str())) {
+        return true;
+      }
+    }
+    SetDllDirectoryW(nullptr);
+    if (LoadLibraryW(L"OpenImageDenoise.dll")) {
+      return true;
+    }
+    outError = "OpenImageDenoise.dll not found beside exe or in oidn/ subfolder";
+    return false;
+  }
+
   bool init(uint32_t w, uint32_t h, std::string& outError) {
     release();
+    if (!ensureOidnLoaded(outError)) {
+      return false;
+    }
     width = w;
     height = h;
     const size_t pxCount = size_t(w) * size_t(h);

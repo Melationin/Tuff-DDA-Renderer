@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(tuff_dda_renderer LANGUAGES CXX)
+project(tuff_dda_renderer LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -135,12 +135,26 @@ if(MSVC)
   set_source_files_properties(src/vma_impl.cpp PROPERTIES COMPILE_OPTIONS "/W0;/utf-8")
 endif()
 
-# Minimal CLI executable
-add_executable(tuff_dda_render src/main.cpp)
-target_link_libraries(tuff_dda_render PRIVATE dda_renderer_lib shell32)
+# Embed all compiled SPIR-V shaders directly into tuff_dda_render.exe via Win32 RCDATA resources
+file(TO_CMAKE_PATH "${CMAKE_CURRENT_BINARY_DIR}/shaders" DDA_SHADERS_DIR_RC)
+set(DDA_EMBEDDED_RC "${CMAKE_CURRENT_BINARY_DIR}/embedded_shaders.rc")
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/embedded_shaders.rc.in"
+  "${DDA_EMBEDDED_RC}"
+  @ONLY
+)
+set_source_files_properties("${DDA_EMBEDDED_RC}" PROPERTIES OBJECT_DEPENDS "${DDA_SHADER_SPVS}")
+
+# Minimal standalone single-file CLI executable
+add_executable(tuff_dda_render src/main.cpp "${DDA_EMBEDDED_RC}")
+target_link_libraries(tuff_dda_render PRIVATE dda_renderer_lib shell32 delayimp)
 target_compile_definitions(tuff_dda_render PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
   target_compile_options(tuff_dda_render PRIVATE /W4 /utf-8)
+  target_link_options(tuff_dda_render PRIVATE "/DELAYLOAD:vulkan-1.dll")
+  if(DDA_USE_OIDN)
+    target_link_options(tuff_dda_render PRIVATE "/DELAYLOAD:OpenImageDenoise.dll")
+  endif()
 endif()
 add_custom_command(TARGET tuff_dda_render POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tuff_dda_render>/shaders"

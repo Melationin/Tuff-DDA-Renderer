@@ -524,26 +524,55 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
     outError = "schematicPath is required.";
     return false;
   }
-  if (opts.outputPath.empty() && opts.fourCornersPrefix.empty()) {
-    outError = "Specify outputPath and/or fourCornersPrefix.";
+  if (opts.outputPath.empty() && opts.fourCornersPrefix.empty() && opts.twoCornersPrefix.empty()) {
+    outError = "Specify outputPath, twoCornersPrefix, and/or fourCornersPrefix.";
     return false;
   }
 
   std::filesystem::path jarPath = opts.clientJarPath;
   if (jarPath.empty()) {
-    // Try %APPDATA%\.minecraft\versions\*\*.jar if user did not pass --jar
     std::error_code ec;
-    wchar_t appData[MAX_PATH]{};
-    const DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-      const std::filesystem::path verDir = std::filesystem::path(appData) / L".minecraft" / L"versions";
-      if (std::filesystem::is_directory(verDir, ec)) {
-        for (const auto& entry : std::filesystem::directory_iterator(verDir, ec)) {
-          if (!entry.is_directory(ec)) continue;
-          const auto cand = entry.path() / (entry.path().filename().wstring() + L".jar");
-          if (std::filesystem::is_regular_file(cand, ec)) {
-            jarPath = cand;
-            break;
+    auto findJarInDir = [&](const std::filesystem::path& dir) -> std::filesystem::path {
+      if (!std::filesystem::is_directory(dir, ec)) return {};
+      std::filesystem::path best;
+      uintmax_t bestSize = 0;
+      for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        if (lowerExt(entry.path()) == L".jar") {
+          const uintmax_t sz = entry.file_size(ec);
+          if (best.empty() || sz > bestSize) {
+            best = entry.path();
+            bestSize = sz;
+          }
+        }
+      }
+      return best;
+    };
+
+    // 1. Prefer a .jar placed next to tuff_dda_render.exe or in current working directory
+    wchar_t exeBuf[MAX_PATH]{};
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    if (exeLen > 0 && exeLen < MAX_PATH) {
+      jarPath = findJarInDir(std::filesystem::path(exeBuf).parent_path());
+    }
+    if (jarPath.empty()) {
+      jarPath = findJarInDir(std::filesystem::current_path(ec));
+    }
+
+    // 2. Fallback: %APPDATA%\.minecraft\versions\*\*.jar
+    if (jarPath.empty()) {
+      wchar_t appData[MAX_PATH]{};
+      const DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+      if (len > 0 && len < MAX_PATH) {
+        const std::filesystem::path verDir = std::filesystem::path(appData) / L".minecraft" / L"versions";
+        if (std::filesystem::is_directory(verDir, ec)) {
+          for (const auto& entry : std::filesystem::directory_iterator(verDir, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const auto cand = entry.path() / (entry.path().filename().wstring() + L".jar");
+            if (std::filesystem::is_regular_file(cand, ec)) {
+              jarPath = cand;
+              break;
+            }
           }
         }
       }
@@ -715,8 +744,8 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
   const double diag = std::sqrt(sx * sx + sy * sy + sz * sz);
 
   std::vector<SnapshotView> views;
-  if (!opts.fourCornersPrefix.empty()) {
-    std::filesystem::path basePrefix = opts.fourCornersPrefix;
+  auto appendCornerViews = [&](const std::filesystem::path& rawPrefix, bool onlySeNw) {
+    std::filesystem::path basePrefix = rawPrefix;
     const std::wstring ext = lowerExt(basePrefix);
     if (ext == L".png" || ext == L".bmp") {
       basePrefix.replace_extension();
@@ -726,13 +755,20 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
       const char* label;
       float yawDeg;
     };
-    constexpr CornerSpec kCorners[4] = {
+    constexpr CornerSpec kFourCorners[4] = {
         {L"_NE.png", "NE", 45.0f},
         {L"_NW.png", "NW", 135.0f},
         {L"_SW.png", "SW", -135.0f},
         {L"_SE.png", "SE", -45.0f},
     };
-    for (const CornerSpec& cs : kCorners) {
+    constexpr CornerSpec kTwoCorners[2] = {
+        {L"_SE.png", "SE", -45.0f},
+        {L"_NW.png", "NW", 135.0f},
+    };
+    const CornerSpec* list = onlySeNw ? kTwoCorners : kFourCorners;
+    const size_t count = onlySeNw ? 2u : 4u;
+    for (size_t i = 0; i < count; ++i) {
+      const CornerSpec& cs = list[i];
       SnapshotView sv{};
       double dist = 0.0;
       sv.fovDeg = fovDeg;
@@ -752,6 +788,12 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
       sv.label = cs.label;
       views.push_back(std::move(sv));
     }
+  };
+  if (!opts.fourCornersPrefix.empty()) {
+    appendCornerViews(opts.fourCornersPrefix, false);
+  }
+  if (!opts.twoCornersPrefix.empty()) {
+    appendCornerViews(opts.twoCornersPrefix, true);
   }
   if (!opts.outputPath.empty()) {
     SnapshotView sv{};

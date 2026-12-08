@@ -1,0 +1,11 @@
+#include "@CMAKE_CURRENT_SOURCE_DIR@/src/embedded_shader_ids.hpp"
+
+TUFF_IDR_SPV_RAYMARCH_SNAPSHOT  RCDATA "@DDA_SHADERS_DIR_RC@/raymarch_snapshot.comp.spv"
+TUFF_IDR_SPV_ADAPTIVE_CLASSIFY  RCDATA "@DDA_SHADERS_DIR_RC@/adaptive_classify.comp.spv"
+TUFF_IDR_SPV_SMAA_POST          RCDATA "@DDA_SHADERS_DIR_RC@/smaa_post.comp.spv"
+TUFF_IDR_SPV_PATHTRACE_SNAPSHOT RCDATA "@DDA_SHADERS_DIR_RC@/pathtrace_snapshot.comp.spv"
+TUFF_IDR_SPV_PATHTRACE_RESOLVE  RCDATA "@DDA_SHADERS_DIR_RC@/pathtrace_resolve.comp.spv"
+TUFF_IDR_SPV_ENTITY_SEED_VERT   RCDATA "@DDA_SHADERS_DIR_RC@/entity_seed.vert.spv"
+TUFF_IDR_SPV_ENTITY_SEED_FRAG   RCDATA "@DDA_SHADERS_DIR_RC@/entity_seed.frag.spv"
+TUFF_IDR_SPV_ENTITY_INST_VERT   RCDATA "@DDA_SHADERS_DIR_RC@/entity_instanced.vert.spv"
+TUFF_IDR_SPV_ENTITY_INST_FRAG   RCDATA "@DDA_SHADERS_DIR_RC@/entity_instanced.frag.spv"

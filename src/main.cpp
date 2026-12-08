@@ -37,6 +37,7 @@ void printUsage() {
             << "  tuff_dda_render <file.litematic|.schem|.nbt> --4corners <prefix> [options]\n\n"
             << "Options:\n"
             << "  -o, --out <out.png>           Single PNG output path\n"
+            << "  --2corners, --se-nw <prefix>  Render SE & NW corners (_SE.png, _NW.png) in one load\n"
             << "  --4corners <prefix>           Render 4 bird's-eye corners (_NE/_NW/_SW/_SE.png)\n"
             << "  --jar <client.jar>            Minecraft client JAR (textures & models; auto-detected if omitted)\n"
             << "  --backend <gpu|cpu>           Render engine: gpu (default, Vulkan Compute) or cpu (0 MB VRAM)\n"
@@ -136,6 +137,10 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
       opts.outputPath = std::filesystem::path(v);
+    } else if (arg == "--2corners" || arg == "--se-nw") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      opts.twoCornersPrefix = std::filesystem::path(v);
     } else if (arg == "--4corners" || arg == "--snapshot-4corners") {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
@@ -363,7 +368,7 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
     opts.adaptiveAa = false;
     opts.ssaa = 2u;
   }
-  if (opts.outputPath.empty() && opts.fourCornersPrefix.empty()) {
+  if (opts.outputPath.empty() && opts.fourCornersPrefix.empty() && opts.twoCornersPrefix.empty()) {
     opts.outputPath = opts.schematicPath;
     opts.outputPath.replace_extension(L".png");
   }
